@@ -276,6 +276,57 @@ def rpc_query_tickets(p):
         })
     return {"trains": trains, "date": date}
 
+def rpc_query_transfer(p):
+    """中转换乘查询（与官网「中转换乘」同口径）：fromCode/toCode/date/middleCode。"""
+    from_code = str(p.get("fromCode") or "").strip().upper()
+    to_code = str(p.get("toCode") or "").strip().upper()
+    middle_code = str(p.get("middleCode") or "").strip().upper()
+    date = str(p.get("date") or "").strip()
+    purpose = p.get("purpose") or "ADULT"
+    if not (from_code and to_code and date):
+        return {"error": "缺少 fromCode/toCode/date"}
+    if not (re.fullmatch(r"[A-Z]{3}", from_code)
+            and re.fullmatch(r"[A-Z]{3}", to_code)
+            and (not middle_code or re.fullmatch(r"[A-Z]{3}", middle_code))):
+        return {"error": "车站代码格式不正确（应为 3 位大写字母）"}
+    try:
+        datetime.date.fromisoformat(date)
+    except ValueError:
+        return {"error": "日期格式必须是 YYYY-MM-DD"}
+    if purpose not in ("ADULT", "0X00"):
+        purpose = "ADULT"
+    if date < time.strftime("%Y-%m-%d"):
+        return {"error": "该日期已过期，12306 不再提供余票查询"}
+    limit_day = time.strftime("%Y-%m-%d",
+                              time.localtime(time.time() + PRESALE_DAYS * 86400))
+    if date > limit_day:
+        return {"error": "该日期尚未开售（12306 预售期约 %d 天，最远可查到 %s）"
+                         % (PRESALE_DAYS, limit_day)}
+    try:
+        middles, plans = ticket.query_transfer(
+            from_code, to_code, date, middle_code=middle_code, purpose=purpose)
+    except ValueError as e:
+        if "Expecting value" in str(e):
+            return {"error": "12306 未返回中转数据（该日可能未开售或查询被限流），稍后再试"}
+        return {"error": str(e)}
+    except Exception as e:
+        return {"error": str(e)}
+    out = []
+    for plan in plans:
+        try:
+            item = ticket.parse_transfer_plan(plan)
+        except Exception as e:
+            _warn("中转方案解析，跳过该条", e)
+            continue
+        if item:
+            out.append(item)
+    stations = []
+    for raw in middles or []:
+        code, _, name = str(raw).partition("#")
+        if code and name:
+            stations.append({"code": code, "name": name})
+    return {"plans": out, "middleStations": stations, "date": date}
+
 def _as_list(value):
     """字符串包成单元素列表、非列表降级为空列表。
 

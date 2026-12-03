@@ -22,6 +22,7 @@ const _NS_TO_OLD = {
   "grab.result": "grabResult",
   "grab.ticker": "grabTicker",
   "tickets.query": "queryTickets",
+  "tickets.transfer": "queryTransfer",
   "seats.priority_feedback": "seatPriorityFeedback",
   "stations.search": "searchStation",
   "presets.list": "listPresets",

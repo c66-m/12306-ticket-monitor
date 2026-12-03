@@ -687,6 +687,137 @@ def query_tickets(from_code, to_code, date, purpose="ADULT"):
     raise last
 
 
+# ---- 中转换乘查询（官方 lcquery，同 12306 官网「中转换乘」）----
+# 官方入口页 /otn/lcQuery/init 里带 var lc_search_url = '/lcquery/queryG'，
+# 该路径会随站点改版漂移，所以每次进程启动时从入口页解析并缓存（同官方脚本）。
+LCQUERY_INIT_URL = "https://kyfw.12306.cn/otn/lcQuery/init"
+_LC_QUERY_URL = None
+
+
+def lc_query_url():
+    """中转查询 URL：从官方入口页解析 lc_search_url，失败退回 /lcquery/queryG。"""
+    global _LC_QUERY_URL
+    with _SESSION_LOCK:
+        if _LC_QUERY_URL:
+            return _LC_QUERY_URL
+    s = get_session()
+    try:
+        r = s.get(LCQUERY_INIT_URL, timeout=20,
+                  headers={"Accept-Language": "zh-CN,zh;q=0.9"})
+        r.raise_for_status()
+        m = re.search(r" var lc_search_url = '(.+?)'", r.text)
+        url = "https://kyfw.12306.cn" + m.group(1) if m else \
+            "https://kyfw.12306.cn/lcquery/queryG"
+    except requests.RequestException:
+        url = "https://kyfw.12306.cn/lcquery/queryG"
+    with _SESSION_LOCK:
+        _LC_QUERY_URL = url
+    return url
+
+
+def query_transfer(from_code, to_code, date, middle_code="", purpose="ADULT"):
+    """中转换乘查询：返回 (中间站候选, 中转方案列表)。
+
+    官方返回 data.middleStationList（"代码#站名"）与 data.middleList（方案）。
+    can_query=Y 时按 result_index 翻页继续拿更多方案（最多 3 页，够前端展示）。
+    """
+    s = get_session()
+    url = lc_query_url()
+    params = {
+        "train_date": date,
+        "from_station_telecode": from_code,
+        "to_station_telecode": to_code,
+        "middle_station": middle_code or "",
+        "result_index": "0",
+        "can_query": "Y",
+        "isShowWZ": "N",
+        "purpose_codes": "00" if purpose != "0X00" else "0X00",
+        "channel": "E",
+    }
+    plans, middles = [], []
+    for _ in range(3):
+        r = s.get(url, params=params, timeout=20,
+                  headers={"Referer": LCQUERY_INIT_URL})
+        r.raise_for_status()
+        data = r.json()
+        payload = data.get("data") if isinstance(data, dict) else None
+        if not isinstance(payload, dict):
+            msg = (data or {}).get("errorMsg") if isinstance(data, dict) else None
+            raise RuntimeError(msg or "中转查询无有效数据")
+        if not middles and payload.get("middleStationList"):
+            middles = payload["middleStationList"]
+        plans.extend(payload.get("middleList") or [])
+        if payload.get("can_query") != "Y":
+            break
+        nxt = str(payload.get("result_index") or "0")
+        if not nxt or nxt == params["result_index"]:
+            break
+        params["result_index"] = nxt
+    return middles, plans
+
+
+# 中转方案里 fullList 单段的席别数字段（字段名 ↔ 席别名，同名席别共用字段）
+TRANSFER_SEAT_FIELDS = {
+    "商务座": "swz_num", "特等座": "tz_num", "优选一等座": "zy_num",
+    "一等座": "zy_num", "二等座": "ze_num", "高级软卧": "gr_num",
+    "高级动卧": "gr_num", "软卧": "rw_num", "动卧": "srrb_num",
+    "一等卧": "rw_num", "二等卧": "yw_num", "硬卧": "yw_num",
+    "软座": "rz_num", "硬座": "yz_num", "无座": "wz_num", "其他": "qt_num",
+}
+
+
+def parse_transfer_leg(leg):
+    """中转方案单段 → 前端结构（车次/时刻/席别三态，口径同 rpc_query_tickets）。"""
+    train_code = leg.get("station_train_code")
+    names = seat_names_all(leg.get("seat_types"), None, train_code)
+    no_ticket = ("", "无", "*", "候补", "0", "--")
+    seats = []
+    for name in names:
+        field = TRANSFER_SEAT_FIELDS.get(name)
+        v = str(leg.get(field) or "").strip() if field else ""
+        if v and v not in no_ticket:
+            seats.append({"name": name, "count": "" if v == "有" else v,
+                          "state": "ok"})
+        else:
+            seats.append({"name": name, "count": "", "state": "sold"})
+    return {
+        "trainCode": train_code,
+        "trainNo": leg.get("train_no"),
+        "fromName": leg.get("from_station_name"),
+        "fromCode": leg.get("from_station_telecode"),
+        "toName": leg.get("to_station_name"),
+        "toCode": leg.get("to_station_telecode"),
+        "startTime": leg.get("start_time"),
+        "arriveTime": leg.get("arrive_time"),
+        "duration": leg.get("lishi"),
+        "dayDiff": leg.get("day_difference"),
+        "seats": seats,
+    }
+
+
+def parse_transfer_plan(plan):
+    """官方中转方案 → 前端结构（两段 + 换乘信息）。"""
+    legs = [parse_transfer_leg(x) for x in (plan.get("fullList") or [])]
+    if len(legs) < 2:
+        return None
+    return {
+        "fromName": plan.get("from_station_name") or legs[0]["fromName"],
+        "toName": plan.get("end_station_name") or legs[-1]["toName"],
+        "middleName": plan.get("middle_station_name"),
+        "middleCode": plan.get("middle_station_code"),
+        "startTime": plan.get("start_time"),
+        "arriveTime": plan.get("arrive_time"),
+        "arriveDate": plan.get("arrive_date"),
+        "totalTime": plan.get("all_lishi"),
+        "totalMinutes": plan.get("all_lishi_minutes"),
+        "waitTime": plan.get("wait_time"),
+        "waitMinutes": plan.get("wait_time_minutes"),
+        "sameStation": plan.get("same_station") == "1",
+        "sameTrain": plan.get("same_train") == "Y",
+        "legs": legs,
+    }
+
+
 # ---- 「该车次全部席别」（车次列表下方的明细）----
 # 官方全量码表 seatTypeCodeForName；比 SEAT_CODE_TO_NAME 多 高级动卧(A)/一等卧(I)/
 # 二等卧(J)/其他(H) —— 这些能显示，但不在下单码表里（抢票路径会剔除）。

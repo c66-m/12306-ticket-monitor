@@ -1804,6 +1804,260 @@ def _run_fill_submit_confirm(ctx, page, info, date, seat_name, seat_code,
                 "picked": [], "dlg_seat": "", "t_submit": 0.0}
 
 
+@_exclusive(lock_timeout=180)
+def order_transfer_via_browser(plan, seat_names, passenger_names, date,
+                               headless=False, verify_timeout=90,
+                               purpose="ADULT", purpose_map=None,
+                               should_stop=None, dry_run=False):
+    """官方中转换乘下单：lcQuery/init → lcConfirmPassenger/initLc → 两段同页勾选 → 一次支付。
+
+    plan: ticket.query_transfer 返回的原始方案 dict（必须含 scretstr 与 fullList）
+    seat_names: [第一程席别名, 第二程席别名]
+    passenger_names: 要勾选的乘车人姓名
+    dry_run: True 时只走到核对窗出现（不点 #qr_submit_id），用于验证选择器/不生成订单
+    返回 (ok, msg, extra)。
+    """
+    from playwright.sync_api import sync_playwright
+
+    seat_names = list(seat_names or [])
+    passenger_names = list(passenger_names or [])
+    if len(seat_names) != 2:
+        return False, "中转方案必须恰好两段席别", None
+    if not (plan or {}).get("scretstr"):
+        return False, "中转方案缺少下单凭证（scretstr）", None
+
+    def _stop():
+        return should_stop is not None and should_stop()
+
+    with contextlib.ExitStack() as stack:
+        p = stack.enter_context(sync_playwright())
+        ctx = launch(p, headless=headless)
+        stack.callback(_safe_close_ctx, ctx)
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        page.set_default_timeout(20000)
+        try:
+            # 官方入口必须从个人中心页进；直接进 lcQuery 会被跳登录页
+            page.goto("https://kyfw.12306.cn/otn/view/index.html",
+                      wait_until="domcontentloaded", timeout=30000)
+            page.wait_for_timeout(800)
+            page.goto("https://kyfw.12306.cn/otn/lcQuery/init",
+                      wait_until="domcontentloaded", timeout=30000)
+            page.wait_for_timeout(800)
+            if "login" in page.url or "passport" in page.url:
+                return False, "已跳转登录门户：无法进入中转下单页", None
+            try:
+                page.wait_for_function("() => typeof window.jQuery !== 'undefined' && typeof window.jQuery.submitOrderRe === 'function'", timeout=15000)
+            except Exception:
+                return False, "中转查询页未加载完成（找不到 $.submitOrderRe）", None
+            page.evaluate("(s) => $.submitOrderRe(s)", plan.get("scretstr") or "")
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                if "lcConfirmPassenger/initLc" in page.url:
+                    break
+                if _stop():
+                    return False, "手动停止", {"reason": "user_stopped"}
+                page.wait_for_timeout(250)
+            if "lcConfirmPassenger/initLc" not in page.url:
+                body = page.evaluate("() => document.body ? document.body.innerText : ''") or ""
+                return False, "未进入中转确认页：%s" % body[:200].replace("\n", " "), None
+            page.wait_for_selector("#submitOrder_id", timeout=15000)
+
+            # 1) 勾乘客（#normal_passenger_id 的 checkbox，按姓名匹配 label 文本）
+            pax = page.evaluate(
+                """(names) => {
+                    const cbs = Array.from(document.querySelectorAll(
+                        '#normal_passenger_id input[type=checkbox]'));
+                    const missing = [];
+                    names.forEach((name) => {
+                        const cb = cbs.find((c) => {
+                            const lab = c.closest('label');
+                            const txt = ((lab ? lab.innerText : '') ||
+                                (c.parentElement ? c.parentElement.innerText : '') || '');
+                            return txt.indexOf(name) >= 0;
+                        });
+                        if (!cb) { missing.push(name); return; }
+                        if (!cb.checked) cb.click();
+                    });
+                    return {missing: missing,
+                            checked: cbs.filter((c) => c.checked).length};
+                }""", passenger_names)
+            if pax.get("missing"):
+                return False, "中转确认页找不到乘车人：%s" % "、".join(pax["missing"]), None
+            if not pax.get("checked"):
+                return False, "中转确认页没有勾选到任何乘车人", None
+
+            # 2) 票种按人对齐（成人票=1，学生票=3）；默认页面是成人票
+            tt_codes = []
+            pm = purpose_map or {}
+            for n in passenger_names:
+                tt_codes.append("3" if (pm.get(n) or purpose) == "0X00" else "1")
+            page.evaluate(
+                """(codes) => {
+                    document.querySelectorAll('select[id^=ticketType_]').forEach(
+                        (sel, i) => {
+                            sel.value = codes[i] || '1';
+                            sel.dispatchEvent(new Event('change', {bubbles: true}));
+                        });
+                }""", tt_codes)
+            page.wait_for_timeout(300)
+            # 学生票改签会弹「是否购买学生票」询问，取消即可继续（与普通下单同口径）
+            try:
+                page.evaluate(
+                    """() => {
+                        const w = document.querySelector('#dialog_xsertcj');
+                        if (w && w.getBoundingClientRect().width > 0
+                              && getComputedStyle(w).display !== 'none') {
+                            const c = document.querySelector('#dialog_xsertcj_cancel');
+                            if (c) c.click();
+                        }
+                    }""")
+            except Exception:
+                pass
+
+            # 3) 两段席别：#train_list .jx-train-item 内 ul.train-seat-box li
+            #    的 value 是 "<席别码>_<席别名>"，点 li 走官方事件链。
+            seat_res = page.evaluate(
+                """(seats) => {
+                    const items = Array.from(document.querySelectorAll(
+                        '#train_list .jx-train-item'));
+                    if (items.length !== seats.length)
+                        return {ok: false, reason: 'leg_count',
+                                found: items.length, need: seats.length};
+                    const clicked = [];
+                    for (let i = 0; i < items.length; i++) {
+                        const lis = Array.from(items[i].querySelectorAll(
+                            'ul.train-seat-box li'));
+                        const target = lis.find((li) => {
+                            const v = li.getAttribute('value') || '';
+                            const p = v.indexOf('_');
+                            return p >= 0 && v.slice(p + 1) === seats[i];
+                        });
+                        if (!target) {
+                            return {ok: false, reason: 'seat_missing', leg: i,
+                                    need: seats[i],
+                                    available: lis.map((li) => li.getAttribute('value'))};
+                        }
+                        target.click();
+                        clicked.push(target.getAttribute('value'));
+                    }
+                    return {ok: true, clicked: clicked};
+                }""", seat_names)
+            if not seat_res.get("ok"):
+                if seat_res.get("reason") == "leg_count":
+                    return False, ("中转确认页段数不匹配（页面 %s 段，需要 %s 段）"
+                                   % (seat_res.get("found"), seat_res.get("need"))), None
+                return False, ("第 %s 段没有席别 %s；可选：%s"
+                               % (int(seat_res.get("leg", 0)) + 1, seat_res.get("need"),
+                                  "、".join(seat_res.get("available") or []))), None
+            page.wait_for_timeout(500)
+            active = page.evaluate(
+                """() => Array.from(document.querySelectorAll(
+                    '#train_list .jx-train-item')).map((el) => {
+                    const a = el.querySelector('ul.train-seat-box li.active');
+                    return a ? (a.getAttribute('value') || '') : '';
+                })""")
+            def _seat_name(v):
+                return v.split("_", 1)[1] if "_" in v else v
+            if [_seat_name(x) for x in active] != seat_names:
+                return False, ("席别未生效（页面当前：%s；期望：%s）"
+                               % ("、".join(active), "、".join(seat_names))), None
+
+            # 4) 提交订单 → 核对窗 → 确认
+            page.evaluate("() => { const e = document.querySelector('#submitOrder_id'); if (e) e.click(); }")
+            clicked = False
+            t_confirm = time.time()
+            while time.time() - t_confirm < 15:
+                if _stop():
+                    return False, "手动停止：提交前用户已停止任务", {"reason": "user_stopped"}
+                try:
+                    page.evaluate(
+                        """() => {
+                            const w = document.querySelector('#dialog_xsertcj');
+                            if (w && w.getBoundingClientRect().width > 0
+                                  && getComputedStyle(w).display !== 'none') {
+                                const c = document.querySelector('#dialog_xsertcj_cancel');
+                                if (c) c.click();
+                            }
+                        }""")
+                except Exception:
+                    pass
+                st = page.evaluate(
+                    """() => {
+                        const e = document.querySelector('#qr_submit_id');
+                        if (!e) return {found: false, cls: '', shown: false};
+                        const r = e.getBoundingClientRect();
+                        return {found: true, cls: e.className,
+                                shown: r.width > 0 && getComputedStyle(e).display !== 'none'};
+                    }""")
+                if st.get("found") and st.get("shown") and _cls_has(st.get("cls"), "btn92s"):
+                    clicked = True
+                    break
+                if _slide_up(page):
+                    _log("  [浏览器-中转] 触发滑块验证：请手动完成（最多等 %d 秒）…" % _SLIDE_WAIT_SEC)
+                    elapsed = _wait_slide_gone(page, _SLIDE_WAIT_SEC, stop=_stop)
+                    if elapsed == "user_stopped":
+                        return False, "手动停止：滑块等待期间用户已停止任务", {"reason": "user_stopped"}
+                    if elapsed is False:
+                        return False, "滑块验证等待超时，本次中转下单中止", {"need_captcha": True}
+                    t_confirm = time.time()
+                page.wait_for_timeout(200)
+            if not clicked:
+                return False, "未点成中转确认（确认按钮始终未启用），本次未提交订单", {"reason": "not_submitted"}
+            dlg = page.evaluate(
+                "() => { const e = document.querySelector('#checkticketinfo_id');"
+                " return e ? (e.innerText || '').replace(/\\s+/g, ' ').slice(0, 800) : ''; }")
+            if dry_run:
+                return True, "已进入中转确认页（未提交）", {"dialog": dlg, "url": page.url}
+            page.evaluate("() => { const e = document.querySelector('#qr_submit_id'); if (e) e.click(); }")
+            _log("  [浏览器-中转] 已点确认，等待付款页/订单结果…")
+            t_submit = time.time()
+            deadline = time.time() + verify_timeout
+            fail_keys = ("订票失败", "出票失败", "余票不足", "系统繁忙", "未完成订单",
+                         "未处理", "已预订", "行程冲突", "已购买")
+            while time.time() < deadline:
+                if _stop():
+                    return False, "手动停止：确认已提交但结果未知，请先到 12306 核对未完成订单", {"reason": "ambiguous"}
+                page.wait_for_timeout(250)
+                url = page.url
+                if "payOrder" in url or "initDc" in url:
+                    locked, body, ev = _wait_pay_locked(page, _PAY_LOCK_WAIT_SEC, _stop)
+                    if locked:
+                        if not headless:
+                            hold = _pay_page_hold_seconds()
+                            if hold:
+                                _hold_pay_page(page, hold, _stop)
+                        return True, "已提交中转订单（未支付，两段同页）：%s" % url, {
+                            "page_kind": "payOrder" if "payOrder" in url else "initDc",
+                            "pay_evidence": ev, "dialog": dlg,
+                            "passengers": "、".join(passenger_names),
+                            "seats": "/".join(seat_names)}
+                    if "payOrder" in url:
+                        return False, "已跳付款页但没出现「席位已锁定」界面——无法确认本次下单成功，请到 12306 核对未完成订单", {"reason": "ambiguous", "page_kind": "payOrder"}
+                try:
+                    body = page.evaluate("() => document.body ? document.body.innerText : ''") or ""
+                except Exception:
+                    body = ""
+                if any(k in body for k in fail_keys):
+                    i = max(0, body.find(next(k for k in fail_keys if k in body)) - 30)
+                    msg = body[i:i + 250].replace("\n", " ")
+                    return False, msg, {"reason": "ambiguous" if clicked else None}
+                if any(k in body for k in _PAY_LOCK_TEXTS):
+                    if not headless:
+                        hold = _pay_page_hold_seconds()
+                        if hold:
+                            _hold_pay_page(page, hold, _stop)
+                    return True, "已提交中转订单（未支付）：%s" % url, {
+                        "page_kind": "initLc", "pay_evidence": _extract_pay_evidence(body),
+                        "dialog": dlg, "passengers": "、".join(passenger_names),
+                        "seats": "/".join(seat_names)}
+            return False, ("提交后 %d 秒未收到明确结果（当前页：%s）——结果未知，"
+                           "请先到 12306 核对未完成订单" % (int(time.time() - t_submit), page.url)), {"reason": "ambiguous"}
+        except Exception as e:
+            if _window_dead_exc(e):
+                return False, "浏览器窗口异常关闭: %s: %s" % (type(e).__name__, str(e)[:180]), {"reason": "browser_dead"}
+            return False, "中转下单异常: %s: %s" % (type(e).__name__, str(e)[:180]), None
+
+
 def _order_impl(info, seat_name, seat_code, passenger_names, date,
                 headless=False, verify_timeout=90, purpose="ADULT", warm=None, tm=None,
                 alias_name=None, purpose_map=None, should_stop=None):

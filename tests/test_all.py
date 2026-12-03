@@ -14411,7 +14411,7 @@ class TestApiRpcContract(TempDirCase):
     # ---- 1. 注册完整性 ----
 
     def test_methods_registry_complete(self):
-        self.assertEqual(len(self.api.METHODS), 46,
+        self.assertEqual(len(self.api.METHODS), 47,
                          "方法数变化必须同步契约测试：%s" % sorted(self.api.METHODS))
         for name, fn in self.api.METHODS.items():
             self.assertTrue(callable(fn), "%s 不可调用" % name)

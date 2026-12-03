@@ -56,7 +56,7 @@ from rpc import sale as _rpc_sale
 
 from rpc.common import (CONFIG_PATH, _warn, _stream, OUT_LOCK, WRITE, FLUSH, emit, push, reply, STATUS_COLOR, _CONFIG_CORRUPT_WARNED, _STAMP_UNSET, _config_stamp, load_config, load_state, remove_task_from_config, update_config_locked, update_state_locked, delete_task_everywhere, normalize_email_settings, read_history_records, _engine, _engine_lock, _engine_start_lock, _engine_thread, _engine_stop, get_engine, engine_running, start_engine, stop_engine, rpc_shutdown, _mark_running_tasks_paused, _pause_all_tasks_on_startup, _auto_start_engine, _log_tag, log_pump, TASK_DEFAULTS_DEF, _task_defaults, _stream)
 from rpc.tasks import (rpc_list_monitor_tasks, _split_date_input, _req_on, rpc_create_task, _TASK_STATUSES, rpc_set_task_status, rpc_resume_all, rpc_pause_all, rpc_delete_task, rpc_start_engine, rpc_stop_engine)
-from rpc.grab import (PRESALE_DAYS, rpc_save_grab_task, rpc_rename_grab_task, rpc_delete_grab_task, _grabbers, rpc_start_grab, rpc_stop_grab, rpc_grab_ticker, rpc_grab_result, rpc_query_tickets, rpc_seat_priority_feedback, _armed_fired, _armed_prepare_lead, _armed_loop, rpc_search_station, rpc_list_presets, rpc_delete_preset, rpc_save_preset)
+from rpc.grab import (PRESALE_DAYS, rpc_save_grab_task, rpc_rename_grab_task, rpc_delete_grab_task, _grabbers, rpc_start_grab, rpc_stop_grab, rpc_grab_ticker, rpc_grab_result, rpc_query_tickets, rpc_query_transfer, rpc_seat_priority_feedback, _armed_fired, _armed_prepare_lead, _armed_loop, rpc_search_station, rpc_list_presets, rpc_delete_preset, rpc_save_preset)
 from rpc.orders import (_reconcile_update, _reconcile_tick, rpc_push_query_history, rpc_list_history, rpc_reconcile_history)
 from rpc.passengers import (rpc_list_passengers, rpc_passenger_detail, rpc_save_passengers, rpc_12306_passengers)
 from rpc.settings import (rpc_ip_locate, rpc_check_update, rpc_get_settings, rpc_save_settings, rpc_test_email)
@@ -109,6 +109,7 @@ METHODS = {
     "grabResult": rpc_grab_result,
     "grabTicker": rpc_grab_ticker,
     "queryTickets": rpc_query_tickets,
+    "queryTransfer": rpc_query_transfer,
     "querySaleDates": rpc_query_sale_dates,
     "listSaleReminders": rpc_list_sale_reminders,
     "createSaleReminder": rpc_create_sale_reminder,
@@ -161,6 +162,7 @@ _NS_TO_OLD = {
     "grab.result": "grabResult",
     "grab.ticker": "grabTicker",
     "tickets.query": "queryTickets",
+    "tickets.transfer": "queryTransfer",
     "sales.query_dates": "querySaleDates",
     "sales.list_reminders": "listSaleReminders",
     "sales.create_reminder": "createSaleReminder",
@@ -200,7 +202,7 @@ _NS_METHODS = {ns: METHODS[old] for ns, old in _NS_TO_OLD.items()}
 # startEngine/stopEngine/shutdown 同列：启停引擎要建引擎（首次联网加载
 # 车站表）/ join 引擎线程最长 10s，同步跑同样会冻结全量 RPC（深审 RPC 簇）。
 _SLOW_METHODS = frozenset({
-    "queryTickets", "querySaleDates", "createSaleReminder", "saveStoredTask",
+    "queryTickets", "queryTransfer", "querySaleDates", "createSaleReminder", "saveStoredTask",
     "checkSession", "relogin", "sync12306Passengers",
     "reconcileHistory", "testEmail", "ipLocate", "getAccount",
     "startEngine", "stopEngine", "shutdown",

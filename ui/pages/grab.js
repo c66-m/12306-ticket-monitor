@@ -74,7 +74,8 @@ export function renderGrabGrid(el) {
       '<div class="sec-head"><h3>' + esc(t.name || t.id) + '</h3><span class="status ' + st + '">' + stLabel + "</span></div>" +
       '<div class="g-count"' + (running ? ' style="color:var(--ok)"' : "") + ">" + esc(t.countdown || "—") + "</div>" +
       '<div class="muted" style="margin:4px 0">' + esc([t.from, t.to].filter(Boolean).join(" → ") || "未设区间") +
-      (t.trains && t.trains.length ? " · " + esc(t.trains.join(",")) : "") + "</div>" +
+      (t.trains && t.trains.length ? " · " + esc(t.trains.join(",")) : "") +
+      (t.transfer ? " · 中转两段同页" : "") + "</div>" +
       '<div class="muted">' + esc((t.seat_types || []).join("/") || "未选席别") + (t.armed ? " · 🔔已武装" : "") + (t.auto_fired ? " · ⚡已自动触发" : "") + "</div>" +
       (hasRes
         ? '<div class="g-result ' + (t.result_ok ? "ok" : amb ? "warn" : "err") + '">' + (t.result_ok ? "✔ " : amb ? "⚠ " : "✖ ") + esc(t.result_msg) +
@@ -158,9 +159,15 @@ export async function openGrabForm(edit) {
     "</div>" +
     '<div class="grab-tabs" role="tablist">' +
     '<button class="grab-tab on" data-tab="query" type="button" role="tab">查询</button>' +
+    '<button class="grab-tab" data-tab="transfer" type="button" role="tab">中转</button>' +
     (!edit ? '<button class="grab-tab" data-tab="stored" type="button" role="tab">储存任务</button>' : "") +
     "</div>" +
     '<div class="grab-pane mt-qresult" id="gQResult"><div class="muted grab-pane-hint">填好出发站、到达站和日期后点「查询」，再点车次与席别。</div></div>' +
+    '<div class="grab-pane hidden" id="gTransferPane">' +
+    '<div class="transfer-bar"><div class="grab-field grow"><label>中转站（留空 = 官方自动推荐）</label>' + stationInput("gmid", "") + "</div>" +
+    '<button class="btn btn-call" id="gTransferQuery" type="button" title="按官方中转换乘查询两段方案">查中转</button></div>' +
+    '<div class="mt-qresult" id="gTResult"><div class="muted grab-pane-hint">填好出发站、到达站和日期后点「查中转」；可选填指定中转站（如 南京南）。</div></div>' +
+    "</div>" +
     (!edit ? '<div class="grab-pane hidden" id="gStoredPane">' + storedPane + "</div>" : "") +
     "</div>" +
     '<div class="form-grid grab-timegrid">' +
@@ -187,6 +194,7 @@ export async function openGrabForm(edit) {
   modal.querySelector("#gCancel").onclick = close;
   bindStation(modal, "gfrom", t.from || "", t.fromCode || "");
   bindStation(modal, "gto", t.to || "", t.toCode || "");
+  bindStation(modal, "gmid", "", "");
 
   // 顶栏交换：只换站名与站码，不动日期
   const swapBtn = modal.querySelector("#gSwap");
@@ -203,8 +211,10 @@ export async function openGrabForm(edit) {
   const activateTab = (name) => {
     modal.querySelectorAll(".grab-tab").forEach((b) => b.classList.toggle("on", b.dataset.tab === name));
     const qp = modal.querySelector("#gQResult");
+    const tp = modal.querySelector("#gTransferPane");
     const sp = modal.querySelector("#gStoredPane");
     if (qp) qp.classList.toggle("hidden", name !== "query");
+    if (tp) tp.classList.toggle("hidden", name !== "transfer");
     if (sp) sp.classList.toggle("hidden", name !== "stored");
   };
   modal.querySelectorAll(".grab-tab").forEach((b) => b.onclick = () => activateTab(b.dataset.tab));
@@ -319,6 +329,172 @@ export async function openGrabForm(edit) {
     } catch (e) { qRes.innerHTML = '<div class="muted" style="padding:6px 2px">查询失败：' + esc(e.message) + "</div>"; }
   };
 
+  // ---- 中转（同官网「中转换乘」）：可选指定中转站，展示两段方案，选中后两段同页一次支付 ----
+  let transferPlans = [];
+  const transferSeats = {};   // 方案序号 -> [Set(第一程席别), Set(第二程席别)]
+  const preferredSeat = (seats) => {
+    const order = ["二等座", "硬座", "硬卧", "软卧", "一等座", "商务座", "无座"];
+    for (const n of order) if (seats.some((s) => s.name === n && s.state === "ok")) return n;
+    const first = seats.find((s) => s.state === "ok");
+    return first ? first.name : "";
+  };
+  const renderTransferPlans = (qRes, plans) => {
+    transferPlans = plans;
+    Object.keys(transferSeats).forEach((k) => delete transferSeats[k]);
+    if (!plans.length) {
+      qRes.innerHTML = '<div class="muted" style="padding:6px 2px">没有查到中转方案，换个日期或指定中转站试试</div>';
+      return;
+    }
+    qRes.innerHTML = plans.map((p, i) => {
+      transferSeats[i] = p.legs.map((leg) => {
+        const s = preferredSeat(leg.seats);
+        return new Set(s ? [s] : []);
+      });
+      const legs = p.legs.map((leg, li) =>
+        '<div class="transfer-leg" data-plan="' + i + '" data-leg="' + li + '">' +
+        '<div class="top"><span class="no">' + esc(leg.trainCode) + '</span><span class="dur">' + esc(leg.startTime) + " → " + esc(leg.arriveTime) + "</span>" +
+        '<span class="muted">' + esc(leg.fromName) + " → " + esc(leg.toName) + (leg.duration ? " · " + esc(leg.duration) : "") + "</span></div>" +
+        '<div class="seats">' + leg.seats.map((s) =>
+          '<span class="seat ' + s.state + (s.state !== "sold" ? " pick" : "") + (transferSeats[i][li].has(s.name) ? " on" : "") + '" data-seat="' + esc(s.name) + '">' + esc(s.name) + (s.count ? " " + esc(s.count) : "") + "</span>").join("") + "</div></div>").join("");
+      return '<div class="transfer-item" data-plan="' + i + '">' +
+        '<div class="transfer-head"><b>' + esc(p.middleName || "中转") + "</b>" +
+        '<span class="muted">换乘' + (p.waitTime ? " · 等待 " + esc(p.waitTime) : "") + (p.sameTrain ? " · 同车换乘" : "") +
+        (p.sameStation ? " · 同站换乘" : "") + (p.totalTime ? " · 全程 " + esc(p.totalTime) : "") + "</span>" +
+        '<span class="transfer-time">' + esc(p.startTime) + " → " + esc(p.arriveTime) + "</span></div>" +
+        '<div class="transfer-legs">' + legs + "</div>" +
+        '<div class="form-actions"><button class="btn btn-mini btn-call" data-adopt="' + i + '">抢这趟中转（两段同页）</button></div></div>';
+    }).join("");
+    qRes.querySelectorAll(".transfer-item").forEach((item) => {
+      item.querySelectorAll(".transfer-leg .seat.pick").forEach((ch) => {
+        ch.onclick = () => {
+          const i = Number(item.dataset.plan);
+          const li = Number(ch.closest(".transfer-leg").dataset.leg);
+          const set = transferSeats[i][li];
+          const name = ch.dataset.seat;
+          // 官方中转确认页每段只能选一个席别：点新的即替换旧的
+          if (set.has(name)) return;
+          set.clear(); set.add(name);
+          ch.closest(".seats").querySelectorAll(".seat").forEach((x) => x.classList.toggle("on", x === ch));
+        };
+      });
+    });
+    qRes.querySelectorAll("[data-adopt]").forEach((btn) => {
+      btn.onclick = () => adoptTransfer(Number(btn.dataset.adopt));
+    });
+    qRes.scrollTop = 0;
+  };
+  const adoptTransfer = async (i) => {
+    const plan = transferPlans[i];
+    if (!plan) return;
+    const seats = (transferSeats[i] || []).map((set) => Array.from(set)[0] || "");
+    for (let li = 0; li < plan.legs.length; li++) {
+      if (!seats[li]) {
+        toast("请为第 " + (li + 1) + " 程点选一个席别", "err");
+        return;
+      }
+    }
+    const pax = Array.from(modal.querySelectorAll("#gPax input:checked")).map((x) => x.value);
+    if (!pax.length) return toast("请勾选乘车人", "err");
+    const base = modal.querySelector("#gName").value.trim() || ("任务 " + (S.grab.length + 1));
+    const date = modal.querySelector("#gDate").value || localDate();
+    const dateTo = modal.querySelector("#gDateTo").value;
+    const st = modal.querySelector("#gStart").value;
+    // 注意：confirmBox 会复用并重建全局 modal 容器，确认后原表单节点已销毁，
+    // 所以这些输入值必须在 confirm 之前取出。
+    const remindMin = Number(modal.querySelector("#gRemind").value) || 10;
+    const warmMin = Number(modal.querySelector("#gWarm").value) || 10;
+    const pollSec = Number(modal.querySelector("#gPoll").value) || 3;
+    const paxPurpose = {};
+    modal.querySelectorAll("#gPax .pax-item").forEach((row) => {
+      const cb = row.querySelector("input:checked");
+      if (cb) paxPurpose[cb.value] = row.querySelector("select").value;
+    });
+    const transfer = {
+      middleCode: plan.middleCode || "",
+      middleName: plan.middleName || "",
+      legs: plan.legs.map((l) => ({
+        trainCode: l.trainCode, fromName: l.fromName, toName: l.toName,
+        fromCode: l.fromCode, toCode: l.toCode,
+      })),
+      seats: seats.slice(),
+    };
+    if (!await confirmBox("中转抢票（两段同页）",
+      "将按 12306 官方中转下单：\n" +
+      plan.legs.map((l, n) => (n + 1) + "程 " + l.trainCode + " " + l.fromName + "→" + l.toName + "（" + seats[n] + "）").join("\n") +
+      "\n两段同页勾选、一次支付；不再拆成两个单程任务。")) return;
+    const makeId = () => (crypto && crypto.randomUUID ? crypto.randomUUID().replace(/-/g, "").slice(0, 8) : Date.now().toString(16) + Math.random().toString(16).slice(2, 5));
+    const task = Object.assign({}, _DEFAULT_LC, {
+      id: makeId(),
+      name: base,
+      from: plan.legs[0].fromName, to: plan.legs[plan.legs.length - 1].toName,
+      fromCode: plan.legs[0].fromCode, toCode: plan.legs[plan.legs.length - 1].toCode,
+      date, date_to: dateTo,
+      trains: plan.legs.map((l) => l.trainCode),
+      seat_types: seats.slice(),
+      seat_priority: "",
+      start_time: st ? st.replace("T", " ") + ":00" : "",
+      remind_minutes: remindMin,
+      warm_minutes: warmMin,
+      poll_seconds: pollSec,
+      passenger_names: pax, pax_purpose: paxPurpose,
+      transfer,
+      status: "idle",
+    });
+    const saved = await call("saveGrabTask", task);
+    if (saved && saved.error) return toast("保存失败：" + saved.error, "err");
+    if (!task.start_time) {
+      const started = await call("startGrab", { id: task.id });
+      if (started && started.error) toast("已保存，但自动开抢失败：" + started.error, "err");
+    }
+    toast("已创建中转抢票任务（两段同页）");
+    close();
+    refreshGrab();
+  };
+
+  modal.querySelector("#gTransferQuery").onclick = async () => {
+    const qRes = modal.querySelector("#gTResult");
+    const from = await resolveStation(modal, "gfrom"), to = await resolveStation(modal, "gto");
+    if (!from || !to) {
+      toast("请先填有效的出发站和到达站再查中转", "err");
+      modal.querySelector('[data-st="' + (!from ? "gfrom" : "gto") + '"] input').focus();
+      return;
+    }
+    if (from.code === to.code) return toast("出发站和到达站不能相同", "err");
+    const midInput = modal.querySelector('[data-st="gmid"] input');
+    let mid = null;
+    if (midInput && midInput.value.trim()) {
+      mid = await resolveStation(modal, "gmid");
+      if (!mid) { toast("中转站没匹配上，换个写法试试", "err"); midInput.focus(); return; }
+    }
+    const dateInput = modal.querySelector("#gDate");
+    const d1 = dateInput.value || localDate();
+    if (!dateInput.value) dateInput.value = d1;
+    activateTab("transfer");
+    qRes.innerHTML = '<div class="muted" style="padding:6px 2px">查询中转中…</div>';
+    try {
+      const r = await call("queryTransfer", { fromCode: from.code, toCode: to.code, date: d1, middleCode: mid ? mid.code : "", purpose: "ADULT" });
+      if (r && r.error) { qRes.innerHTML = '<div class="muted" style="padding:6px 2px">' + esc(r.error) + "</div>"; return; }
+      renderTransferPlans(qRes, r.plans || []);
+      const chips = (r.middleStations || []).slice(0, 12);
+      if (chips.length && qRes.firstChild) {
+        const bar = document.createElement("div");
+        bar.className = "mid-chips";
+        bar.innerHTML = '<span class="muted">推荐中转站：</span>' + chips.map((s) =>
+          '<button class="btn btn-mini btn-ghost" data-mid="' + esc(s.code) + '" data-midname="' + esc(s.name) + '">' + esc(s.name) + "</button>").join("");
+        qRes.insertBefore(bar, qRes.firstChild);
+        bar.querySelectorAll("[data-mid]").forEach((b) => {
+          b.onclick = () => {
+            if (midInput) midInput.value = b.dataset.midname;
+            S["_stgmid"] = { name: b.dataset.midname, code: b.dataset.mid };
+            modal.querySelector("#gTransferQuery").click();
+          };
+        });
+      }
+    } catch (e) {
+      qRes.innerHTML = '<div class="muted" style="padding:6px 2px">查询失败：' + esc(e.message) + "</div>";
+    }
+  };
+
   modal.querySelectorAll("#gPax label.check").forEach((l) => {
     l.addEventListener("change", () => l.classList.toggle("on", l.querySelector("input").checked));
   });
@@ -362,6 +538,7 @@ export async function openGrabForm(edit) {
       warm_minutes: Number(modal.querySelector("#gWarm").value) || 10,
       poll_seconds: Number(modal.querySelector("#gPoll").value) || 3,
       passenger_names: pax, pax_purpose: paxPurpose,
+      transfer: edit && edit.transfer ? edit.transfer : undefined,
       status: edit ? edit.status : "idle",
     });
     const saved = await call("saveGrabTask", task);
