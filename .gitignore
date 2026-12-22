@@ -73,6 +73,11 @@ desktop.ini
 # electron/ 的运行时依赖（含已下载的 electron 二进制），启动脚本直接用本地副本，不进仓库
 node_modules/
 
+# ===== Rust 构建缓存 =====
+desktop/src-tauri/target/
+.cargo-home/
+
+
 # ===== 本地临时文件 =====
 # 原子写的临时名带 pid 后缀（config.json.tmp123 / state.json.guisave456 等）
 *.tmp
@@ -83,3 +88,11 @@ node_modules/
 state.json.bad*
 orders.json
 config.json.pbak*
+
+# ===== 发布便携包 =====
+# release/ 下的文件是实际交付产物，包含 PyInstaller 的 _internal 运行目录、
+# Python 字节码缓存和第三方运行时文件，必须逐文件随仓库保存。
+# 这些例外放在最后，用来覆盖上面的调试产物与开发缓存规则。
+!release/
+!release/12306-ticket-monitor/
+!release/12306-ticket-monitor/**

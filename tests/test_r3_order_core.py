@@ -155,7 +155,8 @@ class TestOrderTicketConfirmContext(unittest.TestCase):
     def test_order_ticket_passes_trip_context_to_confirm(self):
         ticket, task, mocks, patches = _order_ticket_scaffold(self)
         with _Multi(patches):
-            ok, msg, extra = order_mod.order_ticket({}, task, ticket, "二等座")
+            ok, msg, extra = order_mod.order_ticket(
+                {"order_mode": "http"}, task, ticket, "二等座")
         self.assertTrue(ok, msg)
         kw = mocks["confirm_with_busy_retry"].call_args.kwargs
         self.assertEqual(kw["date"], "2026-10-08")
@@ -176,7 +177,7 @@ class TestFindDuplicateExceptionAborts(unittest.TestCase):
         with _Multi(patches):
             with self.assertLogs(order_mod.LOG, level="WARNING") as logs:
                 ok, msg, extra = order_mod.order_ticket(
-                    {}, task, ticket, "二等座")
+                    {"order_mode": "http"}, task, ticket, "二等座")
         self.assertFalse(ok)
         self.assertIn("中止", msg)
         self.assertIsNone(extra)

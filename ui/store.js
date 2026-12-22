@@ -3,6 +3,7 @@
 import { $ } from "./components/dom.js";
 import { toast } from "./components/toast.js";
 import { pushLog } from "./components/log.js";
+import { staggerIn } from "./components/motion.js";
 
 
 export const bridge = window.api;
@@ -81,12 +82,21 @@ export function pageNameHit(k, q) {
   return p.crumb.includes(q) || p.title.includes(q) || (p.aliases || []).some((a) => a.includes(q));
 }
 
-export function goto(page) {
+export function goto(page, opts = {}) {
+  const prevPage = S.page;
   S.page = page;
-  document.querySelectorAll(".nav-item").forEach((n) => n.classList.toggle("active", n.dataset.page === page));
+  document.querySelectorAll(".nav-item").forEach((n) => {
+    const on = n.dataset.page === page;
+    n.classList.toggle("active", on);
+    if (on) n.setAttribute("aria-current", "page"); else n.removeAttribute("aria-current");
+  });
+  // 选中项由 active 类持续放大，前一项自动平滑缩回；重复点击不重排页面。
+  if (prevPage === page && !opts.force) return;
   const bs = $("#btnSettings");
   if (bs) bs.classList.toggle("active", page === "settings");
-  $("#crumb").textContent = "/ " + PAGES[page].crumb;
+  const crumb = $("#crumb");
+  if (crumb) crumb.textContent = PAGES[page].crumb;
+  document.title = PAGES[page].title + " · 12306 车票监控";
   // 切页即收起设置放大面板（面板只在设置页语境使用，避免跨页残留）
   if (_closePanelHook) _closePanelHook();
   renderPage(true); // 导航走抽屉动画
@@ -94,10 +104,9 @@ export function goto(page) {
   const _enterHook = _enterHooks[page]; if (_enterHook) _enterHook();
 }
 
-// animationend 兜底：关动效（html[data-motion="off"]）时 CSS 把 animation
-// 全部禁用，animationend 永不触发，依赖它的清理会永远悬空（切页时旧页堆积、
-// 重复 id）。统一走这里：动画正常结束就按动画走；450ms 没等到则由定时器
-// 执行同一清理。清理幂等，只跑一次，先到者取消后到者。
+// animationend 兜底：系统开启“减少动态效果”时 CSS 会把动画压缩到近零，
+// animationend 可能不按预期触发。统一走这里：动画正常结束就按动画走；
+// 450ms 没等到则由定时器执行同一清理。清理幂等，只跑一次，先到者取消后到者。
 function afterAnim(el, name, fn) {
   let done = false;
   const timer = setTimeout(run, 450);
@@ -115,17 +124,13 @@ function afterAnim(el, name, fn) {
 export function renderPage(animate) {
   const c = $("#content");
   const old = _pageEl && _pageEl.parentNode === c ? _pageEl : null;
-  // 动画切换：只保留当前页退场；连续快速点击留下的历史节点立即移除，
-  // 否则多个 absolute .page 会同时铺在 #content 上，表现为模块重叠。
-  if (animate && old) {
-    old.classList.remove("page-in");
-    old.classList.add("page-out");
-    afterAnim(old, "page-draw-out", () => old.remove());
-  } else if (!animate) {
-    c.innerHTML = ""; // 刷新重建路径：无动画直接清空
-  }
+  // 旧页必须在插入新页前移除：两页同时 absolute inset:0，旧页还保持 opacity 1，
+  // 会从玻璃卡片后面整页透出来（视频里的“任务列表 + 车次查询”叠层）。
+  // 只保留新页自己的进入动画，不再做新旧交叉淡入。
+  if (old) old.remove();
+  if (!animate) c.innerHTML = ""; // 刷新重建路径：无动画直接清空
   for (const node of Array.from(c.children)) {
-    if (node !== old && node.classList && node.classList.contains("page")) node.remove();
+    if (node.classList && node.classList.contains("page")) node.remove();
   }
   const el = document.createElement("div");
   el.className = "page" + (animate ? " page-in" : "");
@@ -136,6 +141,7 @@ export function renderPage(animate) {
     afterAnim(el, "page-draw-in", () => el.classList.remove("page-in"));
   }
   _renderers[S.page](el);
+  staggerIn(el);   // v4: 页面内容错峰进场（统一动效控制层）
 }
 
 // 搜索过滤（列表项文本匹配）

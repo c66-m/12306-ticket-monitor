@@ -248,6 +248,10 @@ def rpc_set_task_status(p):
     task = next((t for t in _task_dicts(cfg) if t.get("name") == name), None)
     if not task:
         return {"ok": False, "error": "任务不存在：" + str(name)}
+    # monitoring 代表用户明确的恢复/启动动作。引擎按需创建，不能只把状态
+    # 写成“监控中”却没有消费者线程。
+    if status == "monitoring" and not engine_running():
+        start_engine()
     if engine_running():
         get_engine().set_task_status(task, status, p.get("message") or "", force=True)
     else:

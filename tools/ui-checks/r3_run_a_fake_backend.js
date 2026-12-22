@@ -2,8 +2,9 @@
 // 断言 R3 前端簇第 3/4/5/6/7 条的渲染层行为。
 const { app, BrowserWindow, ipcMain } = require("electron");
 const path = require("path");
+const { log, error } = require("./safe-log");
 
-const REPO = "/home/hatch/workspace/12306-worktrees/refactor-p4b";
+const REPO = path.resolve(__dirname, "..", "..");
 let failPax = true;      // 初始即失败：S.pax 保持空，表单预拉取必走失败路径
 let failSearch = false;
 let tasks = [
@@ -16,6 +17,8 @@ let tasks = [
 
 ipcMain.handle("rpc", async (_e, method, params) => {
   switch (method) {
+    case "session.check": return { ok: true };
+    case "session.account": return { name: "张三", masked_id: "110***********1234" };
     case "tasks.list": return { tasks, engineRunning: false };
     case "passengers.list":
       if (failPax) throw new Error("后端抖动中");
@@ -38,13 +41,21 @@ ipcMain.handle("rpc", async (_e, method, params) => {
 ipcMain.handle("win-top", () => false);
 ipcMain.handle("mini-open", () => true);
 ipcMain.handle("mini-close", () => true);
+ipcMain.handle("sys-appearance", () => ({
+  dark: false,
+  reducedTransparency: false,
+  highContrast: false,
+  forcedColors: false,
+  accent: "#007aff",
+}));
+ipcMain.handle("sys-theme", () => false);
 ipcMain.on("win", () => {});
 ipcMain.on("mini-win", () => {});
 
 const results = [];
 function rec(name, ok, detail) {
   results.push({ name, ok: !!ok });
-  console.log((ok ? "PASS" : "FAIL") + " | " + name + " | " + (detail || ""));
+  log((ok ? "PASS" : "FAIL") + " | " + name + " | " + (detail || ""));
 }
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -55,7 +66,7 @@ app.whenReady().then(async () => {
   });
   const js = async (e) => {
     try { return await win.webContents.executeJavaScript(e); }
-    catch (err) { console.log("JSFAIL | " + String(e).slice(0, 110) + " | " + err.message); throw err; }
+    catch (err) { log("JSFAIL | " + String(e).slice(0, 110) + " | " + err.message); throw err; }
   };
   await win.loadFile(path.join(REPO, "ui", "index.html"));
   await wait(2500);
@@ -169,6 +180,6 @@ app.whenReady().then(async () => {
   rec("A7 删除空任务部分失败汇总", toastTxt.includes("已删除 1 个空任务，1 个删除失败") && toastTxt.includes("空任务乙"), toastTxt);
 
   const fails = results.filter((r) => !r.ok).length;
-  console.log("SUMMARY pass=" + (results.length - fails) + "/" + results.length);
+  log("SUMMARY pass=" + (results.length - fails) + "/" + results.length);
   app.exit(fails ? 1 : 0);
-}).catch((e) => { console.error("HARNESS ERROR", e); app.exit(2); });
+}).catch((e) => { error("HARNESS ERROR", e); app.exit(2); });

@@ -47,7 +47,7 @@ _DEFAULT_LC = {
     "start_time": "",
     "remind_minutes": 10,
     "warm_minutes": 10,
-    "poll_seconds": 3,
+    "poll_seconds": 1,
     "presets": [],
     "update_url": "",
     "station_history": ["长葛", "确山"],

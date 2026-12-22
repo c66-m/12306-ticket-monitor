@@ -3183,7 +3183,8 @@ class TestTrainCodeCase(TempDirCase):
     def test_monitor_menu_create_task_uppercases_trains(self):
         # monitor.py:237 同上 —— 菜单里输小写 k225，落盘任务应为大写
         import monitor as monitor_mod
-        reads = iter(["长葛", "确山", "2026-12-01", "k225", "1",
+        future_date = (datetime.date.today() + datetime.timedelta(days=30)).isoformat()
+        reads = iter(["长葛", "确山", future_date, "k225", "1",
                       "5", "y", "y", "", "n"])
         captured = {}
         with mock.patch.object(monitor_mod, "read",
@@ -3558,6 +3559,29 @@ class TestBrowserCheckSessionDeep(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(why, "王子昊")
 
+    def test_warm_session_reuses_its_page_for_full_session_check(self):
+        """预热必须同时核对登录态与下单票据，且复用已开页面。"""
+        page = mock.Mock()
+        ctx = mock.Mock(pages=[page])
+        p = mock.Mock()
+        lock = mock.Mock()
+        lock.acquire.return_value = True
+        info = {"train_code": "G101", "from_code": "VNP", "to_code": "AOH",
+                "from_name": "北京南", "to_name": "上海虹桥"}
+        with mock.patch.object(browser_order, "_BROWSER_LOCK", lock), \
+             mock.patch.object(browser_order, "_PROFILE_LOCK", lock), \
+             mock.patch("playwright.sync_api.sync_playwright") as sw, \
+             mock.patch.object(browser_order, "launch", return_value=ctx), \
+             mock.patch.object(browser_order, "_check_ctx_session",
+                               return_value=(True, "王子昊")) as full_check, \
+             mock.patch.object(browser_order, "_goto_and_query",
+                               return_value=(False, [])):
+            sw.return_value.start.return_value = p
+            warm = browser_order.WarmSession(info, "2026-12-22")
+            self.assertTrue(warm.ready)
+            full_check.assert_called_once_with(ctx, page=page)
+            warm.close()
+
 class TestSessionProbeUnknown(unittest.TestCase):
     """顶栏「未登录」的数据源是 `rpc.session._probe_browser_session`。
 
@@ -3623,6 +3647,121 @@ class TestSessionProbeUnknown(unittest.TestCase):
             (False, "checkUser 响应非 JSON（风控页）", False))
         self.assertTrue(res["ok"], "一次验不成不能把有效会话误判为掉线")
         self.assertEqual(res["name"], "王子昊")
+
+
+class TestSessionProbeSingleFlight(unittest.TestCase):
+    def test_concurrent_probe_runs_once(self):
+        from rpc import session as sm
+        sm.reset_session_cache()
+        calls = []
+
+        def slow_probe(**_kwargs):
+            calls.append(1)
+            time.sleep(0.05)
+            return {"ok": True, "unknown": False, "permanent": True,
+                    "message": "测试", "name": "测试"}
+
+        results = []
+        with mock.patch.object(sm, "load_config",
+                               return_value={"order_mode": "browser"}), \
+             mock.patch.object(sm, "_probe_browser_session", side_effect=slow_probe):
+            threads = [
+                threading.Thread(target=lambda: results.append(sm.probe_session()))
+                for _ in range(4)
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        self.assertEqual(len(results), 4)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(all(item["ok"] for item in results))
+
+    def test_login_precheck_can_run_ahead_of_slow_background_probe(self):
+        from rpc import session as sm
+        sm.reset_session_cache()
+        started = threading.Event()
+        release = threading.Event()
+        calls = []
+
+        def fake_probe(**_kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                started.set()
+                release.wait(3)
+                return {"ok": False, "unknown": False, "permanent": True,
+                        "message": "后台慢探测", "name": ""}
+            return {"ok": False, "unknown": False, "permanent": True,
+                    "message": "登录预检", "name": ""}
+
+        with mock.patch.object(sm, "load_config",
+                               return_value={"order_mode": "browser"}), \
+             mock.patch.object(sm, "_probe_browser_session",
+                               side_effect=fake_probe):
+            old_thread = threading.Thread(target=sm.probe_session)
+            old_thread.start()
+            self.assertTrue(started.wait(1), "后台探测没有启动")
+            # independent 是本轮新增的用户主动登录通道；旧全局锁实现会在这里
+            # 一直等到 release，导致“重新登录”最长卡住整段后台探测。
+            precheck = sm.probe_session(
+                force=True, verify_timeout=5, verify_retries=1,
+                skip_recheck=True, independent=True)
+            self.assertEqual(precheck.get("message"), "登录预检")
+            self.assertEqual(len(calls), 2)
+            release.set()
+            old_thread.join(3)
+        self.assertFalse(old_thread.is_alive())
+        sm.reset_session_cache()
+
+    def test_reset_prevents_old_probe_from_repopulating_cache(self):
+        from rpc import session as sm
+        sm.reset_session_cache()
+        started = threading.Event()
+        release = threading.Event()
+        call_no = {"n": 0}
+
+        def fake_probe(**_kwargs):
+            call_no["n"] += 1
+            if call_no["n"] == 1:
+                started.set()
+                release.wait(3)
+                return {"ok": False, "unknown": False, "permanent": True,
+                        "message": "登录前的旧结论", "name": ""}
+            return {"ok": True, "unknown": False, "permanent": True,
+                    "message": "新账号", "name": "新账号"}
+
+        with mock.patch.object(sm, "load_config",
+                               return_value={"order_mode": "browser"}), \
+             mock.patch.object(sm, "_probe_browser_session",
+                               side_effect=fake_probe):
+            old_thread = threading.Thread(target=lambda: sm.probe_session(force=True))
+            old_thread.start()
+            self.assertTrue(started.wait(1), "旧探测没有启动")
+            sm.reset_session_cache()
+            fresh = sm.probe_session()
+            self.assertTrue(fresh.get("ok"))
+            release.set()
+            old_thread.join(3)
+            cached = sm.probe_session()
+            self.assertTrue(cached.get("ok"), "reset 后旧探测不得覆盖新登录结果")
+            self.assertEqual(cached.get("name"), "新账号")
+        sm.reset_session_cache()
+
+    def test_every_python_slow_method_is_declared_in_tauri_shell(self):
+        import api
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        path = os.path.join(root, "desktop", "src-tauri", "src", "backend.rs")
+        source = open(path, encoding="utf-8").read()
+        block = re.search(
+            r"fn slow_method\(.*?matches!\((.*?)\)\s*\}",
+            source, re.S).group(1)
+        rust_methods = set(re.findall(r'"([^"]+)"', block))
+        expected = set(api._SLOW_METHODS)
+        expected.update(
+            namespace for namespace, old in api._NS_TO_OLD.items()
+            if old in api._SLOW_METHODS)
+        self.assertEqual(rust_methods, expected,
+                         "Tauri 慢方法超时表与 Python 分发口径发生漂移")
 
 
 class TestOrderModeDefaults(unittest.TestCase):
@@ -3701,6 +3840,43 @@ class TestEngineIdleKeepalive(TempDirCase):
                                return_value=True):
             e.check_session_if_needed()
         self.assertEqual(e.task_status(t), "paused")
+
+    def test_idle_permanent_logs_tip_not_error(self):
+        # 无活动任务时登录失效是正常待命状态，只记提示，不得写红色错误。
+        e, t = self._idle_engine()
+        with mock.patch.object(browser_order, "busy", return_value=False), \
+             mock.patch.object(browser_order, "check_session",
+                               return_value=(False, "已跳转登录门户")), \
+             mock.patch.object(browser_order, "session_failure_is_permanent",
+                               return_value=True), \
+             self.assertLogs("monitor", level="INFO") as cm:
+            e.check_session_if_needed()
+        self.assertTrue(any("[提示]" in line for line in cm.output), cm.output)
+        self.assertFalse(any("[错误]" in line for line in cm.output), cm.output)
+
+    def test_session_check_is_submitted_without_blocking_scheduler(self):
+        """浏览器体检放到后台线程，调度线程立即返回，且同轮只投递一次。"""
+        from concurrent.futures import ThreadPoolExecutor
+        e = make_engine(self.tmp)
+        started = threading.Event()
+        gate = threading.Event()
+
+        def slow_check():
+            started.set()
+            gate.wait(2)
+
+        e.check_session_if_needed = slow_check
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            state = {}
+            before = time.monotonic()
+            future = e._submit_session_check_if_needed(pool, state)
+            elapsed = time.monotonic() - before
+            self.assertLess(elapsed, 0.2, "会话校验阻塞了调度线程")
+            self.assertTrue(started.wait(1), "后台会话校验没有启动")
+            self.assertIs(e._submit_session_check_if_needed(pool, state), future,
+                          "同一轮会话校验被重复投递")
+            gate.set()
+            future.result(timeout=2)
 
 
 class TestTask101ReloginPrecheck(unittest.TestCase):
@@ -3915,9 +4091,9 @@ class TestReloginPrecheckFast(unittest.TestCase):
 
 
 class TestLoginSkipsBrowserRecheck(unittest.TestCase):
-    """登录路径判失效跳过无头复核；展示路径保留复核（防误报未登录）。"""
+    """明确的登录门户跳转免重复冷启浏览器；模糊失效仍保留复核。"""
 
-    def _probe(self, **kw):
+    def _probe(self, verify_result=(False, "未登录", True), **kw):
         from rpc import session as sm
         sm.reset_session_cache()
         with mock.patch.object(sm, "load_config",
@@ -3926,7 +4102,7 @@ class TestLoginSkipsBrowserRecheck(unittest.TestCase):
              mock.patch.object(sm.order_mod, "session_from_browser_state",
                                return_value=object()), \
              mock.patch.object(sm.order_mod, "verify_session",
-                               return_value=(False, "未登录", True)), \
+                               return_value=verify_result), \
              mock.patch.object(sm.browser_order, "busy", return_value=False), \
              mock.patch.object(sm.browser_order, "check_session",
                                return_value=(False, "已跳转登录门户")) as cs:
@@ -3944,6 +4120,17 @@ class TestLoginSkipsBrowserRecheck(unittest.TestCase):
         cs.assert_called_once()
         self.assertFalse(res["ok"])
         self.assertTrue(res["permanent"])
+
+    def test_explicit_portal_skips_slow_browser_recheck(self):
+        """启动弹窗快路：12306 已明确跳到护照页时直接返回，不再冷启 Edge。"""
+        portal = ("已跳转登录门户："
+                  "https://kyfw.12306.cn/otn/passport?redirect=/otn/index/initMy12306Api")
+        res, cs = self._probe(verify_result=(False, portal, True))
+        cs.assert_not_called()
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["unknown"])
+        self.assertTrue(res["permanent"])
+        self.assertEqual(res["message"], portal)
 
 
 class _FakePage:
@@ -4031,10 +4218,12 @@ class TestLoginPollLoopIdle(unittest.TestCase):
 
 
 class TestLoginSlowProbeLead(unittest.TestCase):
-    """无 tk 信号时的兜底探测：首次推迟 5 秒（曾是 20 秒），之后每 15 秒。
+    """无 tk 信号时的兜底探测：首次推迟 5 秒（曾是 20 秒），之后每 5 秒。
 
     背景：12306 改版让 tk Cookie 不落地时，登录成功只能靠兜底探测识别；
     20 秒起兜意味着用户明明登完了还要干等十几秒才被认出来，慢全卡在这。
+    后续间隔曾是 15 秒：uam 中转页已进快信号白名单后，兜底只剩「Cookie 与
+    URL 双双读不到」这种真异常场景，5 秒一探，别再让用户干等 15 秒。
     """
 
     def test_first_slow_probe_fires_at_about_5_seconds(self):
@@ -4062,10 +4251,72 @@ class TestLoginSlowProbeLead(unittest.TestCase):
         self.assertLess(probes[0] - 1000.0, 15,
                         "首次兜底探测应在约 5 秒处（旧口径 20 秒）：%r" % (probes,))
         self.assertGreaterEqual(len(probes), 3,
-                                "首次之后应按 15 秒间隔继续兜底：%r" % (probes,))
+                                "首次之后应按 5 秒间隔继续兜底：%r" % (probes,))
+        if len(probes) >= 2:
+            self.assertLess(probes[1] - probes[0], 8,
+                            "兜底间隔应为 5 秒（旧口径 15 秒）：%r" % (probes,))
 
     def _tmp(self):
         d = tempfile.mkdtemp(prefix="t12306_slow_")
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        return d
+
+
+class TestLoginUamTransitSignal(unittest.TestCase):
+    """扫码确认后的 uam 中转页必须算「快信号」。
+
+    现象（2026-12-17 用户截图）：扫完码在手机上确认了，浏览器停在
+    kyfw.12306.cn/otn/passport?redirect=/otn/login/userLogin 的
+    「页面加载中，请稍候…」，程序却判「无信号」→ 掉进 15 秒兜底节奏，
+    用户感觉「明明确认了还是很慢」。
+
+    根因：signal 的 URL 白名单只有 initMy12306 / /otn/view/ / /otn/index，
+    中转页 /otn/passport 不在其中；而中转期间 tk Cookie 往往还没落地。
+    """
+
+    def _run_login(self, url, timeout=12):
+        import browser_order as bo
+        clock = _FakeClock()
+        probes = []
+
+        def _probe(_page):
+            probes.append(clock.now)
+            return False, ""
+
+        class _Ctx(_FakeCtx):
+            def __init__(self):
+                _FakeCtx.__init__(self)
+                self.pages = [_FakePage()]
+                self.pages[0].url = url
+
+        orig_lock = bo._PROFILE_LOCK
+        bo._PROFILE_LOCK = bo._ProfileLock(os.path.join(self._tmp(), "uam.lock"))
+        try:
+            with mock.patch.object(bo, "time", clock),                     mock.patch.object(bo, "launch", lambda _p, headless=False, extra_args=None: _Ctx()),                     mock.patch.object(bo, "_page_session_ok", _probe),                     mock.patch.object(bo, "_log"),                     mock.patch("playwright.sync_api.sync_playwright",
+                               lambda: _FakePlaywright()):
+                self.assertFalse(bo.login(timeout_sec=timeout))
+        finally:
+            bo._PROFILE_LOCK = orig_lock
+        return probes
+
+    def test_uam_transit_page_counts_as_fast_signal(self):
+        probes = self._run_login(
+            "https://kyfw.12306.cn/otn/passport?redirect=/otn/login/userLogin")
+        self.assertGreaterEqual(len(probes), 3,
+                                "中转页应走 2 秒快节拍，而不是 5 秒兜底：%r" % (probes,))
+        if len(probes) >= 2:
+            self.assertLess(probes[1] - probes[0], 4,
+                            "中转页的探测间隔应为约 2 秒：%r" % (probes,))
+
+    def test_blank_page_still_uses_slow_cadence(self):
+        probes = self._run_login("about:blank")
+        self.assertTrue(probes, "无信号时兜底探测仍须跑")
+        if len(probes) >= 2:
+            self.assertGreaterEqual(probes[1] - probes[0], 4,
+                                    "无信号页不该被当中转页提速：%r" % (probes,))
+
+    def _tmp(self):
+        d = tempfile.mkdtemp(prefix="t12306_uam_")
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         return d
 
@@ -4448,8 +4699,10 @@ class TestSlowEndpointTuning(unittest.TestCase):
         self.assertIs(got, fake_ctx)
         _, kwargs = fake_chromium.launch_persistent_context.call_args
         args = " ".join(kwargs.get("args") or [])
-        self.assertIn("--disk-cache-size=", args, "要给磁盘缓存留出空间")
+        self.assertIn("--disk-cache-size=67108864", args, "缓存上限应控制在 64MB")
+        self.assertIn("--media-cache-size=33554432", args, "媒体缓存上限应控制在 32MB")
         self.assertIn("--disable-background-networking", args, "别让后台同步抢带宽")
+        self.assertIn("--disable-component-update", args, "别让后台组件更新占用磁盘和进程")
 
     def _tmp(self):
         d = tempfile.mkdtemp(prefix="t12306_tune_")
@@ -4979,6 +5232,11 @@ class TestSlideWaitDeadlineCompensation(TempDirCase):
     def _stub_playwright(self):
         import sys
         import types as _types
+        self._pw_missing = object()
+        self._pw_saved = {
+            name: sys.modules.get(name, self._pw_missing)
+            for name in ("playwright", "playwright.sync_api")
+        }
         pw = _types.ModuleType("playwright")
         pw_sync = _types.ModuleType("playwright.sync_api")
 
@@ -4994,8 +5252,11 @@ class TestSlideWaitDeadlineCompensation(TempDirCase):
 
     def _unstub_playwright(self):
         import sys
-        for name in self._pw_mods:
-            sys.modules.pop(name, None)
+        for name, previous in self._pw_saved.items():
+            if previous is self._pw_missing:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = previous
 
     def _run_order(self):
         """滑块耗时 60s 的一次完整下单（确认窗 + 结果等待各触发一次滑块）。"""
@@ -6258,6 +6519,11 @@ class TestTask52SliderAmbiguous(TempDirCase):
     def _stub_playwright(self):
         import sys
         import types as _types
+        self._pw_missing = object()
+        self._pw_saved = {
+            name: sys.modules.get(name, self._pw_missing)
+            for name in ("playwright", "playwright.sync_api")
+        }
         pw = _types.ModuleType("playwright")
         pw_sync = _types.ModuleType("playwright.sync_api")
 
@@ -6273,8 +6539,11 @@ class TestTask52SliderAmbiguous(TempDirCase):
 
     def _unstub_playwright(self):
         import sys
-        for name in self._pw_mods:
-            sys.modules.pop(name, None)
+        for name, previous in self._pw_saved.items():
+            if previous is self._pw_missing:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = previous
 
     def _run(self, qr_enable=True, result_slides=1, slide_result=False):
         """驱动一次完整下单到结果等待滑块路径。slide_result 传给 _wait_slide_gone。"""
@@ -6495,6 +6764,11 @@ class TestB1OldChainFailWord(TempDirCase):
     def _stub_playwright(self):
         import sys
         import types as _types
+        self._pw_missing = object()
+        self._pw_saved = {
+            name: sys.modules.get(name, self._pw_missing)
+            for name in ("playwright", "playwright.sync_api")
+        }
         pw = _types.ModuleType("playwright")
         pw_sync = _types.ModuleType("playwright.sync_api")
 
@@ -6510,8 +6784,11 @@ class TestB1OldChainFailWord(TempDirCase):
 
     def _unstub_playwright(self):
         import sys
-        for name in self._pw_mods:
-            sys.modules.pop(name, None)
+        for name, previous in self._pw_saved.items():
+            if previous is self._pw_missing:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = previous
 
     def _run(self, body_after_click):
         clock = self._Clock()
@@ -7398,6 +7675,23 @@ class TestNotifyP3(TempDirCase):
         self.assertFalse(ok)
         self.assertEqual(m_ssl.call_count, 1)
         m_sleep.assert_not_called()
+
+    def test_smtp_plain_auth_535_is_explicit_auth_failure(self):
+        # QQ 邮箱：AUTH PLAIN 返回 535 后 smtplib 会继续试 AUTH LOGIN，
+        # 服务器直接断开，旧路径只剩模糊的 Connection unexpectedly closed。
+        # 服务端支持 PLAIN 时必须显式走 PLAIN，535 当场按认证失败返回。
+        import smtplib as _smtplib
+        inst = mock.MagicMock()
+        inst.esmtp_features = {"auth": "LOGIN PLAIN"}
+        inst.auth.side_effect = _smtplib.SMTPAuthenticationError(
+            535, b"Login fail. Account is abnormal")
+        with mock.patch("notify.smtplib.SMTP_SSL", return_value=inst):
+            ok, msg = notify_mod.send_email(self._email_cfg(), "s", "b")
+        self.assertFalse(ok)
+        self.assertIn("认证失败", msg)
+        self.assertIn("Login fail", msg)
+        inst.auth.assert_called_once()
+        inst.login.assert_not_called()
 
     def test_passengers_public_secrets_api(self):
         # passengers 暴露公开 protect_secret/unprotect_secret；notify 委托
@@ -8919,6 +9213,11 @@ class TestTask70BrowserOrder(TempDirCase):
     def _stub_playwright_cold(self):
         import sys
         import types as _types
+        missing = object()
+        saved = {
+            name: sys.modules.get(name, missing)
+            for name in ("playwright", "playwright.sync_api")
+        }
         pw = _types.ModuleType("playwright")
         pw_sync = _types.ModuleType("playwright.sync_api")
         cm = mock.MagicMock()
@@ -8928,7 +9227,15 @@ class TestTask70BrowserOrder(TempDirCase):
         mods = {"playwright": pw, "playwright.sync_api": pw_sync}
         for name, mod in mods.items():
             sys.modules[name] = mod
-        self.addCleanup(lambda: [sys.modules.pop(n, None) for n in mods])
+
+        def restore():
+            for name, previous in saved.items():
+                if previous is missing:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = previous
+
+        self.addCleanup(restore)
 
     def test_early_exception_not_masked_by_unbound_clicked(self):
         # 步骤 1–6.5（clicked = False 赋值点之前）抛异常：外层 except 必须读到
@@ -11765,6 +12072,61 @@ class TestTask94GuiStartupRobustness(TempDirCase):
             self.assertEqual(rpc_common.read_history_records(), [])
 
 
+class TestScheduledGrabDeferredValidation(unittest.TestCase):
+    """定时抢票只在预热窗口做一次完整校验，不再提前冷启浏览器。"""
+
+    def _run_with_clock(self, start, warm_up):
+        fixed = datetime.datetime(2030, 1, 1, 8, 0, 0)
+
+        class FrozenDateTime(datetime.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed
+
+        class StopAtFirstWait:
+            def is_set(self):
+                return False
+
+            def wait(self, _seconds):
+                return True
+
+        lc = {"from": "北京南", "to": "上海虹桥", "date": "2030-01-02",
+              "trains": ["G101"], "seat_types": ["二等座"],
+              "seat_priority": "", "passenger_names": ["张三"],
+              "warm_minutes": 10}
+        g = grabber.Grabber(lc)
+        g._log = lambda _message: None
+        g.stop_event = StopAtFirstWait()
+        with mock.patch.object(grabber, "datetime", FrozenDateTime), \
+             mock.patch.object(grabber, "parse_dt", return_value=start), \
+             mock.patch.object(grabber.ticket, "load_station_map",
+                               return_value=({"北京南": "VNP", "上海虹桥": "AOH"},
+                                             {"VNP": "北京南", "AOH": "上海虹桥"})), \
+             mock.patch.object(grabber.browser_order, "check_session") as check, \
+             mock.patch.object(grabber.browser_order, "warm_up",
+                               side_effect=warm_up):
+            g._run()
+        return check
+
+    def test_far_future_task_waits_without_browser_check(self):
+        start = datetime.datetime(2030, 1, 1, 11, 0, 0)
+        check = self._run_with_clock(start, [])
+        check.assert_not_called()
+
+    def test_successful_warmup_replaces_duplicate_session_check(self):
+        start = datetime.datetime(2030, 1, 1, 8, 5, 0)
+        warm = mock.Mock()
+        check = self._run_with_clock(start, [warm])
+        check.assert_not_called()
+        warm.close.assert_called_once()
+
+    def test_transient_warmup_failure_does_not_launch_slow_recheck_before_sale(self):
+        start = datetime.datetime(2030, 1, 1, 8, 5, 0)
+        check = self._run_with_clock(
+            start, RuntimeError("预热时会话不可用：校验异常: goto timeout"))
+        check.assert_not_called()
+
+
 class TestTask95WarmReuseSessionRevalidation(TempDirCase):
     """Task 95: browser_order P2（warm 复用永不复验会话 → 误导性超时 + 任务自停）。
 
@@ -13859,7 +14221,7 @@ class TestAutoStartEngine(TempDirCase):
              mock.patch.object(api.grabber, "log"):
             self.assertEqual(api._pause_all_tasks_on_startup(), 0)
 
-    def test_auto_start_engine_pauses_then_starts(self):
+    def test_auto_start_engine_pauses_but_stays_lazy(self):
         import api
         order = []
         with mock.patch.object(api, "load_config", return_value={}), \
@@ -13867,10 +14229,9 @@ class TestAutoStartEngine(TempDirCase):
                                side_effect=lambda: order.append("pause")), \
              mock.patch.object(api, "start_engine",
                                side_effect=lambda: (order.append("start"), True)[1]):
-            self.assertTrue(api._auto_start_engine())
-        # 顺序：先落盘暂停所有任务，再起引擎（引擎首次创建会读 state，
-        # 反了就会把上次在跑的任务直接捡起来开抢）
-        self.assertEqual(order, ["pause", "start"])
+            self.assertFalse(api._auto_start_engine())
+        # 空闲启动只落盘暂停标记；恢复任务时由状态切换显式起引擎。
+        self.assertEqual(order, ["pause"])
 
     def test_auto_start_engine_disabled_by_config(self):
         import api
@@ -13882,6 +14243,21 @@ class TestAutoStartEngine(TempDirCase):
             self.assertFalse(api._auto_start_engine())
         self.assertFalse(m_pause.called)
         self.assertFalse(m_st.called)
+
+    def test_setting_task_monitoring_starts_the_lazy_engine(self):
+        import api
+        engine = mock.Mock()
+        with mock.patch.object(api, "load_config",
+                               return_value={"tasks": [{"name": "任务A"}]}), \
+             mock.patch.object(api, "engine_running",
+                               side_effect=[False, True]), \
+             mock.patch.object(api, "start_engine") as start, \
+             mock.patch.object(api, "get_engine", return_value=engine):
+            result = api.rpc_set_task_status(
+                {"name": "任务A", "status": "monitoring", "message": "恢复"})
+        self.assertTrue(result["ok"])
+        start.assert_called_once_with()
+        engine.set_task_status.assert_called_once()
 
     def test_main_calls_auto_start_before_ready(self):
         import api
@@ -14381,7 +14757,8 @@ class TestApiRpcContract(TempDirCase):
     # ---- 1. 注册完整性 ----
 
     def test_methods_registry_complete(self):
-        self.assertEqual(len(self.api.METHODS), 39,
+        # 48 = 47 + logout（退出登录，2026-12-17 新增；头像改弹账号窗后需要它）
+        self.assertEqual(len(self.api.METHODS), 48,
                          "方法数变化必须同步契约测试：%s" % sorted(self.api.METHODS))
         for name, fn in self.api.METHODS.items():
             self.assertTrue(callable(fn), "%s 不可调用" % name)
@@ -14861,7 +15238,7 @@ class TestProblemLog(TempDirCase):
         self.assertTrue(logutil.clear_problem_log(path=self.path))
         self.assertEqual(logutil.read_problem_log(path=self.path), [])
 
-    def test_handler_captures_warning_and_error_only(self):
+    def test_handler_captures_warning_error_and_explicit_tip(self):
         import logutil
         h = logutil.ProblemLogHandler(path=self.path)
         logger = logging.getLogger("t12306_test_problem")
@@ -14874,12 +15251,59 @@ class TestProblemLog(TempDirCase):
             raise ValueError("炸了")
         except ValueError:
             logger.exception("异常也要")
+        logger.info("[提示] 当前无活动任务，等待重新登录")
         recs = logutil.read_problem_log(path=self.path)
         msgs = [r["message"] for r in recs]
         self.assertIn("要这条 警告", msgs)
         self.assertIn("异常也要", msgs)
         self.assertNotIn("不要这条", msgs)
-        self.assertIn("ValueError: 炸了", recs[0]["trace"])
+        self.assertIn("[提示] 当前无活动任务，等待重新登录", msgs)
+        tip = next(r for r in recs if r["message"].startswith("[提示]"))
+        self.assertEqual(tip["level"], "INFO")
+        self.assertIn("ValueError: 炸了", recs[1]["trace"])
+
+    def test_normal_logout_entry_is_info_not_error(self):
+        # 旧台账已按 logging level 写死 ERROR；读取时要用新口径重新定级。
+        import logutil
+        logutil.append_problem(
+            "ERROR", "engine:1849",
+            "[错误] 登录会话已失效：已跳转登录门户（当前无活动任务，等待重新登录）",
+            path=self.path)
+        got = logutil.read_problem_log(path=self.path)
+        self.assertEqual(got[0]["level"], "INFO")
+
+    def test_session_invalid_without_stopped_task_is_info(self):
+        # 正常退出：登录票据不完整/会话失效但没任务被停，按提示处理，不标红。
+        import logutil
+        logutil.append_problem(
+            "ERROR", "engine:1850",
+            "[错误] 登录票据不完整，请重新登录",
+            path=self.path)
+        got = logutil.read_problem_log(path=self.path)
+        self.assertEqual(got[0]["level"], "INFO")
+
+    def test_session_invalid_with_stopped_task_is_warning(self):
+        # 有任务因此停止：只升到警告（黄色），仍不是故障红。
+        import logutil
+        logutil.append_problem(
+            "ERROR", "engine:1851",
+            "[错误] 登录会话已失效，以下任务的抢票已停止：任务A、任务B",
+            path=self.path)
+        got = logutil.read_problem_log(path=self.path)
+        self.assertEqual(got[0]["level"], "WARNING")
+
+    def test_message_prefix_overrides_logging_level(self):
+        # 日志级别和文案前缀不一致时，以面向用户的前缀为准：
+        # [警告] 不能因为调用方用了 LOG.error 就显示成红色错误。
+        import logutil
+        logutil.append_problem("ERROR", "passengers:373",
+                               "[警告] 乘车人文件读取失败", path=self.path)
+        logutil.append_problem("WARNING", "engine:1753",
+                               "[错误] 任务「t1」失败", path=self.path)
+        got = logutil.read_problem_log(path=self.path, limit=10)
+        by_msg = {r["message"]: r["level"] for r in got}
+        self.assertEqual(by_msg["[警告] 乘车人文件读取失败"], "WARNING")
+        self.assertEqual(by_msg["[错误] 任务「t1」失败"], "ERROR")
 
     def test_trim_keeps_recent_entries(self):
         import logutil
@@ -16005,6 +16429,260 @@ class TestR3SupportCluster(TempDirCase):
         self.assertEqual(json.load(open(dst, encoding="utf-8")), {"k": 1})
         # RED on old code: 直写分支从不 fsync → fsync_calls 为空
         self.assertGreaterEqual(len(fsync_calls), 1)
+
+
+class TestSaleCalendar(unittest.TestCase):
+    """预售日期计算：纯函数，不碰网络/文件。"""
+
+    def test_parse_sale_time(self):
+        import sale_calendar
+        self.assertEqual(sale_calendar.parse_sale_time("1245").strftime("%H:%M"), "12:45")
+        self.assertEqual(sale_calendar.parse_sale_time("0905").strftime("%H:%M"), "09:05")
+        self.assertEqual(sale_calendar.parse_sale_time("0000").strftime("%H:%M"), "00:00")
+        self.assertIsNone(sale_calendar.parse_sale_time(""))
+        self.assertIsNone(sale_calendar.parse_sale_time("2460"))
+
+    def test_build_sale_rows_skips_past_sales(self):
+        import sale_calendar
+        now = datetime.datetime(2026, 11, 1, 10, 0)
+        rows = sale_calendar.build_sale_rows(
+            datetime.date(2026, 11, 1), 20, "12:45", now=now, presale_days=14)
+        self.assertEqual(len(rows), 6)
+        first = rows[0]
+        self.assertEqual(first["travelDate"], "2026-11-15")
+        self.assertEqual(first["saleDate"], "2026-11-01")
+        self.assertEqual(first["saleTime"], "12:45")
+        self.assertEqual(first["saleAt"], "2026-11-01 12:45:00")
+        self.assertEqual(first["weekday"], "周日")
+        self.assertEqual(first["minutesUntilSale"], 165)
+        self.assertTrue(all(r["saleAtTs"] > now.timestamp() for r in rows))
+
+    def test_build_sale_rows_today_after_sale_time_is_past(self):
+        import sale_calendar
+        now = datetime.datetime(2026, 11, 1, 13, 0)
+        rows = sale_calendar.build_sale_rows(
+            datetime.date(2026, 11, 1), 20, "12:45", now=now, presale_days=14)
+        self.assertEqual(rows[0]["travelDate"], "2026-11-16")
+
+
+class TestSaleRpc(TempDirCase):
+    """预售查询与开售邮件提醒的 RPC 行为。"""
+
+    def setUp(self):
+        super().setUp()
+        from rpc import sale as sale_mod
+        self.sale = sale_mod
+        self.email_cfg = {"notify": {"email": {"enabled": True}}}
+        p = mock.patch.object(sale_mod, "_reminders_path",
+                              return_value=os.path.join(self.tmp, "sale_reminders.json"))
+        p.start()
+        self.addCleanup(p.stop)
+        p2 = mock.patch.object(sale_mod, "load_config", return_value=self.email_cfg)
+        p2.start()
+        self.addCleanup(p2.stop)
+        p3 = mock.patch.object(sale_mod, "_stored_tasks_path",
+                               return_value=os.path.join(self.tmp, "stored_tasks.json"))
+        p3.start()
+        self.addCleanup(p3.stop)
+
+    def _stations(self):
+        return {
+            "VNP": {"name": "北京南", "saleTime": "12:45"},
+            "AOH": {"name": "上海虹桥", "saleTime": "13:45"},
+        }
+
+    def _now(self):
+        return datetime.datetime(2026, 11, 1, 10, 0)
+
+    def _query(self, days=20):
+        with mock.patch.object(self.sale, "_fetch_sale_times",
+                               return_value=self._stations()), \
+             mock.patch.object(self.sale, "_now", return_value=self._now()):
+            return self.sale.rpc_query_sale_dates(
+                {"fromCode": "VNP", "toCode": "AOH", "days": days})
+
+    def _create(self):
+        with mock.patch.object(self.sale, "_fetch_sale_times",
+                               return_value=self._stations()), \
+             mock.patch.object(self.sale, "_now", return_value=self._now()):
+            return self.sale.rpc_create_sale_reminder(
+                {"fromCode": "VNP", "toCode": "AOH", "travelDate": "2026-11-15"})
+
+    def test_query_sale_dates_returns_first_sale_and_rows(self):
+        r = self._query()
+        self.assertEqual(r["from"]["name"], "北京南")
+        self.assertEqual(r["from"]["saleTime"], "12:45")
+        self.assertEqual(r["to"]["name"], "上海虹桥")
+        self.assertEqual(r["presaleDays"], 14)
+        self.assertEqual(r["rows"][0]["travelDate"], "2026-11-15")
+        self.assertEqual(r["rows"][0]["saleAt"], "2026-11-01 12:45:00")
+        self.assertTrue(r["mailEnabled"])
+
+    def test_query_rejects_unknown_station(self):
+        with mock.patch.object(self.sale, "_fetch_sale_times",
+                               return_value=self._stations()), \
+             mock.patch.object(self.sale, "_now", return_value=self._now()):
+            r = self.sale.rpc_query_sale_dates(
+                {"fromCode": "XXX", "toCode": "AOH", "days": 20})
+        self.assertIn("error", r)
+        self.assertIn("XXX", r["error"])
+
+    def test_create_requires_enabled_email(self):
+        self.sale.load_config.return_value = {"notify": {"email": {"enabled": False}}}
+        r = self._create()
+        self.assertFalse(r.get("ok"))
+        self.assertIn("邮件", r["error"])
+
+    def test_create_and_duplicate_reminder(self):
+        r = self._create()
+        self.assertTrue(r["ok"], r)
+        rid = r["reminder"]["id"]
+        self.assertEqual(r["reminder"]["travelDate"], "2026-11-15")
+        self.assertEqual(r["reminder"]["triggerAt"], "2026-11-01 12:15:00")
+        r2 = self._create()
+        self.assertTrue(r2["ok"], r2)
+        self.assertTrue(r2.get("duplicate"))
+        self.assertEqual(r2["reminder"]["id"], rid)
+
+    def test_query_marks_existing_reminder(self):
+        created = self._create()
+        r = self._query()
+        row = [x for x in r["rows"] if x["travelDate"] == "2026-11-15"][0]
+        self.assertEqual(row["reminderId"], created["reminder"]["id"])
+
+    def test_tick_sends_due_reminder_once(self):
+        created = self._create()
+        self.assertTrue(created["ok"], created)
+        with mock.patch.object(self.sale.notify, "send_email",
+                               return_value=(True, "邮件已发送")) as m:
+            res = self.sale.sale_reminder_tick(
+                now=datetime.datetime(2026, 11, 1, 12, 20))
+        self.assertEqual(res["sent"], 1)
+        m.assert_called_once()
+        subject = m.call_args[0][1]
+        body = m.call_args[0][2]
+        self.assertIn("开售提醒", subject)
+        self.assertIn("北京南", subject)
+        self.assertIn("2026-11-15", body)
+        listed = self.sale.rpc_list_sale_reminders(
+            {"fromCode": "VNP", "toCode": "AOH"})
+        self.assertEqual(listed["reminders"][0]["status"], "sent")
+
+    def test_tick_skips_after_sale_started(self):
+        created = self._create()
+        self.assertTrue(created["ok"], created)
+        with mock.patch.object(self.sale.notify, "send_email") as m:
+            res = self.sale.sale_reminder_tick(
+                now=datetime.datetime(2026, 11, 1, 12, 46))
+        self.assertEqual(res["sent"], 0)
+        m.assert_not_called()
+
+    # ---- 储存任务：不依赖邮件，开抢后自动删除 ----
+
+    def _save_stored(self, travel="2026-11-15"):
+        with mock.patch.object(self.sale, "_fetch_sale_times",
+                               return_value=self._stations()), \
+             mock.patch.object(self.sale, "_now", return_value=self._now()):
+            return self.sale.rpc_save_stored_task(
+                {"fromCode": "VNP", "toCode": "AOH", "travelDate": travel})
+
+    def test_save_stored_task_does_not_require_email(self):
+        self.sale.load_config.return_value = {"notify": {"email": {"enabled": False}}}
+        r = self._save_stored()
+        self.assertTrue(r["ok"], r)
+        task = r["task"]
+        self.assertEqual(task["fromName"], "北京南")
+        self.assertEqual(task["toName"], "上海虹桥")
+        self.assertEqual(task["travelDate"], "2026-11-15")
+        self.assertEqual(task["saleAt"], "2026-11-01 12:45:00")
+        self.assertTrue(os.path.exists(os.path.join(self.tmp, "stored_tasks.json")))
+
+    def test_save_stored_task_duplicate_returns_same_id(self):
+        a = self._save_stored()
+        b = self._save_stored()
+        self.assertTrue(b.get("duplicate"), b)
+        self.assertEqual(a["task"]["id"], b["task"]["id"])
+
+    def test_list_stored_tasks_purges_expired(self):
+        self._save_stored()
+        with mock.patch.object(self.sale, "_now",
+                               return_value=datetime.datetime(2026, 11, 1, 12, 46)):
+            r = self.sale.rpc_list_stored_tasks({})
+        self.assertEqual(r["tasks"], [])
+        with open(os.path.join(self.tmp, "stored_tasks.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["tasks"], [])
+
+    def test_delete_stored_task(self):
+        created = self._save_stored()
+        rid = created["task"]["id"]
+        r = self.sale.rpc_delete_stored_task({"id": rid})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(self.sale.rpc_list_stored_tasks({})["tasks"], [])
+
+    def test_query_marks_existing_stored_task(self):
+        created = self._save_stored()
+        r = self._query()
+        row = [x for x in r["rows"] if x["travelDate"] == "2026-11-15"][0]
+        self.assertEqual(row["storedTaskId"], created["task"]["id"])
+
+
+class TestUserDataDir(TempDirCase):
+    """升级不丢数据：配置/运行数据解析到用户目录，旧安装目录只做一次性迁移。"""
+
+    def _env(self, user):
+        return {
+            "T12306_DATA_DIR": os.path.join(user, "data"),
+            "T12306_CONFIG_DIR": user,
+            "T12306_LOG_DIR": os.path.join(user, "logs"),
+            "T12306_APP_DB": os.path.join(user, "data", "app.db"),
+        }
+
+    def test_paths_prefer_user_dirs(self):
+        user = os.path.join(self.tmp, "user")
+        with mock.patch.dict(os.environ, self._env(user), clear=False):
+            self.assertEqual(appcommon.config_path(self.tmp),
+                             os.path.join(user, "config.json"))
+            self.assertEqual(appcommon.launcher_config_path(self.tmp),
+                             os.path.join(user, "launcher_config.json"))
+            self.assertEqual(appcommon.logs_dir(self.tmp),
+                             os.path.join(user, "logs"))
+
+    def test_migrate_copies_legacy_once_without_overwrite(self):
+        legacy = os.path.join(self.tmp, "legacy")
+        user = os.path.join(self.tmp, "user")
+        os.makedirs(os.path.join(legacy, "data"))
+        os.makedirs(os.path.join(user, "data"))
+        with open(os.path.join(legacy, "config.json"), "w", encoding="utf-8") as f:
+            json.dump({"tasks": [{"name": "旧任务"}], "notify": {"email": {"enabled": True}}}, f)
+        with open(os.path.join(legacy, "launcher_config.json"), "w", encoding="utf-8") as f:
+            json.dump({"presets": [{"name": "旧预设"}]}, f)
+        with open(os.path.join(legacy, "data", "order_history.json"), "w", encoding="utf-8") as f:
+            json.dump([{"time": "2026-10-31 12:32:59", "order_no": "EC72599319"}], f)
+        os.makedirs(os.path.join(legacy, ".browser_profile"))
+        with open(os.path.join(legacy, ".browser_profile", "Cookies"), "w", encoding="utf-8") as f:
+            f.write("cookie")
+        os.makedirs(os.path.join(legacy, "logs"))
+        with open(os.path.join(legacy, "logs", "order_locked.png"), "w", encoding="utf-8") as f:
+            f.write("png")
+        # 用户目录已有配置：迁移不能覆盖用户后来的修改
+        with open(os.path.join(user, "config.json"), "w", encoding="utf-8") as f:
+            json.dump({"tasks": [{"name": "用户新任务"}]}, f)
+
+        with mock.patch.dict(os.environ, self._env(user), clear=False):
+            first = appcommon.migrate_legacy_data(legacy_root=legacy)
+            self.assertFalse(first["errors"])
+            with open(os.path.join(user, "config.json"), encoding="utf-8") as f:
+                self.assertEqual(json.load(f)["tasks"][0]["name"], "用户新任务")
+            with open(os.path.join(user, "data", "order_history.json"), encoding="utf-8") as f:
+                self.assertEqual(len(json.load(f)), 1)
+            self.assertTrue(os.path.exists(os.path.join(user, "data", ".browser_profile", "Cookies")))
+            self.assertTrue(os.path.exists(os.path.join(user, "logs", "order_locked.png")))
+            self.assertTrue(os.path.exists(os.path.join(user, ".migrated-to-user-data")))
+
+            os.remove(os.path.join(user, "data", "order_history.json"))
+            second = appcommon.migrate_legacy_data(legacy_root=legacy)
+            self.assertTrue(second["skipped"])
+            self.assertFalse(os.path.exists(os.path.join(user, "data", "order_history.json")))
 
 
 if __name__ == "__main__":

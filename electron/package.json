@@ -1,12 +1,18 @@
 {
-  "name": "12306-desktop",
-  "version": "1.0.0",
-  "description": "12306 车票监控与自动购票系统 - Electron 壳",
+  "name": "12306-ticket-monitor",
+  "version": "1.1.3",
+  "description": "12306 车票监控与自动购票系统",
   "main": "main.js",
+  "private": true,
+  "author": "nimo",
   "scripts": {
-    "start": "electron ."
+    "postinstall": "node scripts/prune-electron-dist.js",
+    "start": "electron .",
+    "lint": "node --check main.js && node --check preload.js && node --check storage.js && node --check tests/storage.test.js",
+    "test": "node tests/storage.test.js",
+    "check:ui": "node ../ui/tests/icons-check.mjs && node ../ui/tests/motion-check.mjs && node ../ui/tests/contrast-check.mjs && node ../ui/tests/accessibility-check.mjs"
   },
   "devDependencies": {
-    "electron": "^33.0.0"
+    "electron": "^33.4.11"
   }
 }

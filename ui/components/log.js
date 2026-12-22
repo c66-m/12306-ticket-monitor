@@ -10,7 +10,7 @@ export function makeLogLine(line, tag) {
   const t = tagMap[tag] || "INFO";
   const div = document.createElement("div");
   div.className = "log-line t-" + (tag || "info");
-  div.innerHTML = '<span class="ts">' + ts + '<span class="tag">' + t + '</span><span>' + esc(line) + '</span>';
+  div.innerHTML = '<time class="ts">' + ts + '</time><span class="log-tag">' + t + '</span><span class="log-msg">' + esc(line) + "</span>";
   return div;
 }
 

@@ -1,0 +1,1 @@
+{"desktop":{"identifier":"desktop","description":"主窗口与抢票小窗的最小权限集","local":true,"windows":["main","mini"],"permissions":["core:default","core:window:allow-start-dragging"]}}

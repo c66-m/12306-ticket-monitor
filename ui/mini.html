@@ -1,35 +1,90 @@
 <!DOCTYPE html>
 <html lang="zh-CN" data-theme="light">
 <head>
-<meta charset="UTF-8">
-<title>12306 抢票小窗</title>
-<link rel="stylesheet" href="mini.css">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http: https:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost; media-src 'none'; object-src 'none'; base-uri 'none'; frame-src 'none'; form-action 'none'">
+  <title>12306 抢票小窗</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="mini.css">
 </head>
 <body data-wall="flat">
+  <div class="mini-shell" id="mini">
+    <header class="mini-bar glass glass-chrome" data-tauri-drag-region="deep">
+      <div class="mini-brand" data-tauri-drag-region>
+        <span class="logo" aria-hidden="true" data-tauri-drag-region>
+          <svg class="ui-icon" data-icon="ticket" viewBox="0 0 24 24"></svg>
+        </span>
+        <div class="mini-brand-copy" data-tauri-drag-region><b data-tauri-drag-region>抢票小窗</b><small data-tauri-drag-region>实时结果</small></div>
+      </div>
 
-<div class="mini" id="mini">
+      <button class="mini-engine" id="mEngine" type="button" title="返回主窗口查看监控">
+        <span class="dot" aria-hidden="true"></span>
+        <span id="mEngineText">未启动</span>
+      </button>
 
-  <header class="mbar glass glass-chrome">
-    <span class="mtitle">抢票小窗</span>
-    <span class="mstatus" id="mEngine"><span class="dot"></span><span id="mEngineText">未启动</span></span>
-    <span class="mspacer"></span>
-    <button class="mb" id="mTop" title="置顶" aria-label="置顶"><svg viewBox="0 0 12 12"><path d="M6 1.9v6.2"/><path d="M3.5 4.4 6 1.9l2.5 2.5"/><path d="M2.7 10.2h6.6"/></svg></button>
-    <button class="mb" id="mBack" title="回到主窗口" aria-label="回到主窗口"><svg viewBox="0 0 12 12"><path d="M7.4 2.6 4 6l3.4 3.4"/><path d="M2.4 6h5"/></svg></button>
-    <button class="mb" id="mMin" title="最小化" aria-label="最小化"><svg viewBox="0 0 12 12"><path d="M2.4 6h7.2"/></svg></button>
-    <button class="mb mb-close" id="mClose" title="关闭小窗（回到主窗口）" aria-label="关闭"><svg viewBox="0 0 12 12"><path d="M3 3l6 6M9 3l-6 6"/></svg></button>
-  </header>
+      <div class="mini-winbtns" aria-label="小窗控制">
+        <button class="mb" id="mTop" type="button" title="置顶" aria-label="小窗置顶" aria-pressed="false">
+          <svg class="ui-icon" data-icon="pin" viewBox="0 0 24 24"></svg>
+        </button>
+        <button class="mb" id="mBack" type="button" title="回到主窗口" aria-label="回到主窗口">
+          <svg class="ui-icon" data-icon="back" viewBox="0 0 24 24"></svg>
+        </button>
+        <button class="mb" id="mMin" type="button" title="最小化" aria-label="最小化小窗">
+          <svg class="ui-icon" data-icon="minimize" viewBox="0 0 24 24"></svg>
+        </button>
+        <button class="mb mb-close" id="mClose" type="button" title="关闭小窗" aria-label="关闭小窗">
+          <svg class="ui-icon" data-icon="close" viewBox="0 0 24 24"></svg>
+        </button>
+      </div>
+    </header>
 
-  <div class="mrow">
-    <span class="chip" id="mAcc" title="点击回主窗查看会话">账号检查中…</span>
-    <span class="mspacer"></span>
-    <button class="btn btn-mini" id="mToggle">启动监控</button>
+    <section class="mini-toolbar">
+      <button class="mini-account" id="mAcc" type="button" title="点击回主窗管理账号">
+        <span class="ava" aria-hidden="true">
+          <svg class="ui-icon" data-icon="user" viewBox="0 0 24 24"></svg>
+        </span>
+        <span class="meta"><b id="mAccName">账号检查中…</b><small id="mAccSub">返回主窗可管理会话</small></span>
+      </button>
+      <button class="btn btn-mini btn-call" id="mToggle" type="button">启动监控</button>
+    </section>
+
+    <main class="mini-main">
+      <section class="mini-panel mini-tasks-panel" aria-label="关注中的任务">
+        <header class="mini-panel-head">
+          <div><b>关注中的任务</b><small>结果 · 待核对 · 运行中</small></div>
+          <span class="count" id="mTaskCount">0</span>
+        </header>
+        <div class="mini-tasks" id="mTasks">
+          <div class="mini-empty mini-empty-rich">
+            <span class="mini-empty-icon" aria-hidden="true">
+              <svg class="ui-icon" data-icon="radar" viewBox="0 0 24 24"></svg>
+            </span>
+            <b>暂无重点任务</b>
+            <span>在“直接抢票”中创建监控任务后，结果会显示在这里。</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="mini-panel mini-logs-panel" aria-label="抢票日志">
+        <header class="mini-panel-head">
+          <div><b>抢票动态</b><small>只显示关键事件</small></div>
+        </header>
+        <div class="mini-logs" id="mLogs" role="log" aria-label="抢票日志">
+          <div class="mini-empty mini-empty-rich">
+            <span class="mini-empty-icon" aria-hidden="true">
+              <svg class="ui-icon" data-icon="document" viewBox="0 0 24 24"></svg>
+            </span>
+            <b>暂无关键动态</b>
+            <span>有票、抢到或错误事件会实时显示在这里。</span>
+          </div>
+        </div>
+      </section>
+    </main>
   </div>
 
-  <div class="mtasks" id="mTasks"><div class="muted">暂无正在进行的任务</div></div>
-
-  <div class="mlogs" id="mLogs"></div>
-</div>
-
-<script type="module" src="mini.js"></script>
+  <script src="tauri-bridge.js"></script>
+  <script type="module" src="mini.js"></script>
 </body>
 </html>

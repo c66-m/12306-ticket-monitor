@@ -25,6 +25,7 @@ _undo_backup/launcher.py.20261013-2230。）
 
 import json
 import logging
+import math
 import os
 import queue
 import re
@@ -72,10 +73,10 @@ from grabber_utils import (
     _norm_query,
 )
 
-__version__ = "1.0.0"
-LAUNCHER_CFG_PATH = os.path.join(HERE, "launcher_config.json")
+__version__ = "1.1.3"
+LAUNCHER_CFG_PATH = appcommon.launcher_config_path(HERE)
 GRAB_TASKS_PATH = appcommon.data_path("grab_tasks.json")
-LOG_DIR = os.path.join(HERE, "logs")
+LOG_DIR = appcommon.logs_dir(HERE)
 
 
 def _monitor_cfg_path():
@@ -85,9 +86,32 @@ def _monitor_cfg_path():
     无法重定向（既有 9 个用例正是靠 patch HERE 隔离真实配置的）；函数每次
     读全局 HERE，patch 立即生效。
     """
-    return os.path.join(HERE, "config.json")
+    return appcommon.config_path(HERE)
 
 LOGQ = queue.Queue()
+
+
+def normalize_poll_seconds(value, default=1.0):
+    """把任务轮询间隔收敛到 1–60 秒，拒绝 NaN/Infinity。"""
+    try:
+        numeric = float(value) if value not in (None, "") else float(default)
+    except (TypeError, ValueError):
+        numeric = float(default)
+    if not math.isfinite(numeric):
+        numeric = float(default)
+    return min(60.0, max(1.0, numeric))
+
+
+def poll_wait_seconds(round_started, poll, now=None):
+    """固定节拍：下一轮查询按开始时间计，不把上一轮的 HTTP 耗时累加进去。"""
+    current = time.monotonic() if now is None else now
+    return max(0.0, float(poll) - max(0.0, current - round_started))
+
+
+def query_failure_wait_seconds(poll, failures):
+    """连续查询失败时退避；正常无票轮询仍保持固定高速节拍。"""
+    exponent = min(max(int(failures) - 1, 0), 5)
+    return min(30.0, max(1.0, float(poll)) * (2 ** exponent))
 
 
 class _QHandler(logging.Handler):
@@ -222,6 +246,30 @@ _display_trains = appcommon.display_trains
 _SESSION_LOCK = threading.Lock()  # 多任务并发时，浏览器会话校验/登录串行化
 
 
+def _pick_transfer_plan(plans, legs, seats):
+    """从官方中转方案里挑出与任务配置完全匹配、且两段指定席别都有票的方案。"""
+    want = [(str(x.get("trainCode") or ""), str(x.get("fromCode") or ""),
+             str(x.get("toCode") or "")) for x in (legs or [])]
+    for raw in plans or []:
+        if not (raw or {}).get("scretstr"):
+            continue
+        item = ticket.parse_transfer_plan(raw)
+        if not item or len(item.get("legs") or []) != len(want):
+            continue
+        got = [(str(x.get("trainCode") or ""), str(x.get("fromCode") or ""),
+                str(x.get("toCode") or "")) for x in item["legs"]]
+        if got != want:
+            continue
+        for i, seat in enumerate(seats):
+            leg = item["legs"][i]
+            if not any(s.get("name") == seat and s.get("state") == "ok"
+                       for s in (leg.get("seats") or [])):
+                break
+        else:
+            return raw
+    return None
+
+
 class Grabber(threading.Thread):
     """后台抢票线程：校验会话 → 循环查询 → 命中即下单。
 
@@ -258,9 +306,184 @@ class Grabber(threading.Thread):
 
     # ---- 内部 ----
 
+    def _run_transfer(self):
+        """中转任务：按官方 lcConfirmPassenger/initLc 两段同页勾选、一次支付。
+
+        任务字段 transfer = {middleCode, middleName, legs:[{trainCode,fromName,
+        toName,fromCode,toCode},...], seats:[第一程席别,第二程席别]}。
+        每轮先查官方中转方案，匹配用户选的两段车次与席别，命中后直接走浏览器
+        官方确认页下单；不是拆成两个单程任务。
+        """
+        log = self._log
+        lc = self.lc
+        tr = lc.get("transfer") or {}
+        from_ = (lc.get("from") or "").strip()
+        to_ = (lc.get("to") or "").strip()
+        date = (lc.get("date") or "").strip()
+        legs = tr.get("legs") or []
+        seats = [str(s or "").strip() for s in (tr.get("seats") or [])]
+        names = [n for n in _display_seat_types(lc.get("passenger_names")) if n]
+        if not (from_ and to_ and date):
+            self.result = (False, "中转任务缺少出发站/到达站/日期")
+            return
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", date):
+            self.result = (False, "日期格式应为 YYYY-MM-DD")
+            return
+        if len(legs) != 2 or len(seats) != 2 or not all(seats):
+            self.result = (False, "中转任务必须包含两段车次和两段席别")
+            return
+        try:
+            name2code, _ = ticket.load_station_map()
+        except Exception as e:
+            self.result = (False, "车站数据加载失败（网络异常），请联网后重试")
+            log("[网络] 车站数据加载失败：%s" % e)
+            return
+        fc = str(lc.get("fromCode") or "").strip().upper() or name2code.get(from_) or ""
+        tc = str(lc.get("toCode") or "").strip().upper() or name2code.get(to_) or ""
+        if not fc or not tc:
+            self.result = (False, "车站无法识别：%s → %s" % (from_, to_))
+            return
+
+        # 到点开抢：和普通任务一样支持 start_time；中转查询本身不预热浏览器
+        st = parse_dt(lc.get("start_time"))
+        if st and datetime.now() < st:
+            wait = (st - datetime.now()).total_seconds()
+            log("[中转] 等待开抢时间 %s（%.0f 秒）" % (st.strftime("%Y-%m-%d %H:%M:%S"), wait))
+            if self.stop_event.wait(wait):
+                return
+
+        # 会话校验（与普通任务同口径，多任务串行，避免多个浏览器同时操作）
+        log("[会话] 正在校验登录状态…（中转任务）")
+        with _SESSION_LOCK:
+            ok, who = False, ""
+            for attempt in range(60):
+                if self.stop_event.is_set():
+                    break
+                if browser_order.busy():
+                    log("[会话] 浏览器被其他任务占用，15 秒后再试（已等 %d 次）" % (attempt + 1))
+                    if self.stop_event.wait(15):
+                        break
+                    continue
+                try:
+                    ok, who = browser_order.check_session()
+                    break
+                except Exception as e:
+                    if browser_order.busy():
+                        continue
+                    ok, who = False, str(e)
+                    break
+            if not self.stop_event.is_set() and not ok:
+                log("[会话] 当前未登录（%s），尝试拉起登录窗口…" % who)
+                try:
+                    browser_order.login(timeout_sec=240, stop_event=self.stop_event,
+                                        lock_timeout=120)
+                    if not self.stop_event.is_set():
+                        ok, who = browser_order.check_session()
+                except Exception as e:
+                    log("[错误] 登录过程异常：%s" % e)
+        if not ok:
+            self.result = (False, "已手动停止" if self.stop_event.is_set()
+                           else "登录失败或超时：%s" % who)
+            return
+        log("[会话] 已登录：%s" % who)
+
+        poll = normalize_poll_seconds(lc.get("poll_seconds"))
+        mon_cfg = appcommon.read_config_or_empty(_monitor_cfg_path())
+        hist_path = appcommon.history_path_of(mon_cfg, HERE)
+        purpose = purpose_of(lc)
+        purpose_map = purpose_map_of(lc)
+        log("[中转] %s → %s %s，方案：%s + %s，席别：%s / %s" % (
+            from_, to_, date, legs[0].get("trainCode"), legs[1].get("trainCode"),
+            seats[0], seats[1]))
+
+        query_fail_streak = 0
+        while not self.stop_event.is_set():
+            round_started = time.monotonic()
+            try:
+                _, plans = ticket.query_transfer(
+                    fc, tc, date, middle_code=(tr.get("middleCode") or ""),
+                    purpose=purpose)
+            except Exception as e:
+                query_fail_streak += 1
+                wait_s = max(poll_wait_seconds(round_started, poll),
+                             query_failure_wait_seconds(poll, query_fail_streak))
+                log("[错误] 中转查询失败：%s（%s 秒后重试）" % (e, int(wait_s)))
+                if self.stop_event.wait(wait_s):
+                    break
+                continue
+            query_fail_streak = 0
+            plan = _pick_transfer_plan(plans, legs, seats)
+            if plan is None:
+                log("[等待] 暂无匹配的中转方案（%s + %s，%s/%s 有票）…" % (
+                    legs[0].get("trainCode"), legs[1].get("trainCode"), seats[0], seats[1]))
+                if self.stop_event.wait(poll_wait_seconds(round_started, poll)):
+                    break
+                continue
+            log("[有票] 中转 %s + %s 命中，开始官方两段同页下单…" % (
+                legs[0].get("trainCode"), legs[1].get("trainCode")))
+            try:
+                ok, msg, extra = browser_order.order_transfer_via_browser(
+                    plan, seats, names, date, headless=False,
+                    purpose=purpose, purpose_map=purpose_map,
+                    should_stop=self.stop_event.is_set)
+            except Exception as e:
+                log("[错误] 中转下单异常：%s: %s（%s 秒后重试）" % (
+                    type(e).__name__, e, int(poll)))
+                if self.stop_event.wait(poll):
+                    break
+                continue
+            extra = extra or {}
+            if not ok and browser_order.session_failure_is_permanent(msg):
+                self.result = (False, "登录会话已失效（%s）。请点界面上的「重新登录」后重新开抢" % msg)
+                log("[错误] %s" % self.result[1])
+                return
+            if ok:
+                self.result = (True, msg)
+                log("[抢到] %s" % _mask_pii_text(msg))
+                info = {
+                    "train_code": "%s+%s" % (legs[0].get("trainCode"), legs[1].get("trainCode")),
+                    "from_name": legs[0].get("fromName") or from_,
+                    "to_name": legs[1].get("toName") or to_,
+                    "start_time": legs[0].get("startTime") or "",
+                    "arrive_time": legs[1].get("arriveTime") or "",
+                    "query_date": date,
+                }
+                try:
+                    appcommon.append_history(hist_path, {
+                        "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                        "task": lc.get("name") or "中转抢票",
+                        "result": "success", "train": info["train_code"],
+                        "date": date, "from": info["from_name"], "to": info["to_name"],
+                        "seat": "/".join(seats), "passengers": names,
+                        "order_no": extra.get("order_no") or "",
+                        "screenshot": extra.get("screenshot") or "",
+                        "message": msg, "notify": "已通知(启动器)"})
+                except Exception as e:
+                    log("[提醒] 购票历史写入失败：%s" % e)
+                try:
+                    self._notify_success(info, "/".join(seats), msg)
+                except Exception:
+                    pass
+                return
+            if extra.get("reason") == "ambiguous":
+                self.result_reason = "ambiguous"
+                self.result = (False, "结果未知待核对——请先到 12306 查未支付订单，勿重复下单（%s）" % msg)
+                log("[待核对] %s" % self.result[1])
+                return
+            if extra.get("reason") in ("dup", "browser_dead"):
+                self.result = (False, msg)
+                log("[停止] %s" % msg)
+                return
+            log("[提醒] 中转下单未成功：%s（%s 秒后重试）" % (msg, int(poll)))
+            if self.stop_event.wait(poll):
+                break
+        self.result = (False, "已手动停止")
+
     def _run(self):
         log = self._log
         lc = self.lc
+        if lc.get("transfer"):
+            return self._run_transfer()
         # 历史文件路径与监控系统同源(config.history_file),别写错文件
         # 读失败（缺文件/坏档）按空配置走缺省名——appcommon 单源口径。
         # mon_cfg 留变量：下单分流要读 order_flow_mode / order_flow（新链开关）
@@ -321,47 +544,10 @@ class Grabber(threading.Thread):
             self.result = (False, "车站无法识别：%s → %s" % (from_, to_))
             return
 
-        # 1) 会话（多任务并发时串行校验，避免两个线程同时操作同一个浏览器）
-        log("[会话] 正在校验登录状态…（复用本机登录信息，全程无浏览器窗口）")
-        with _SESSION_LOCK:
-            ok, who = False, ""
-            for attempt in range(60):
-                if self.stop_event.is_set():
-                    break
-                if browser_order.busy():
-                    # 多任务并行：另一任务正占着浏览器（预热/下单/登录）。
-                    # 抢锁超时 ≠ 未登录——等对方放锁再试，别把自己的任务误杀。
-                    log("[会话] 浏览器被其他任务占用，15 秒后再试（已等 %d 次）" % (attempt + 1))
-                    if self.stop_event.wait(15):
-                        break
-                    continue
-                try:
-                    ok, who = browser_order.check_session()
-                    break
-                except Exception as e:
-                    if browser_order.busy():
-                        # 竞态：busy() 探完到拿锁之间被其他任务抢先——回到等待
-                        continue
-                    log("[错误] 会话校验失败：%s" % e)
-                    ok, who = False, str(e)
-                    break
-            if not self.stop_event.is_set() and not ok:
-                log("[会话] 当前未登录（%s），尝试拉起登录窗口，请在浏览器里完成登录…" % who)
-                try:
-                    browser_order.login(timeout_sec=240, stop_event=self.stop_event,
-                                        lock_timeout=120)
-                    if not self.stop_event.is_set():
-                        ok, who = browser_order.check_session()
-                except Exception as e:
-                    log("[错误] 登录过程异常：%s" % e)
-        if not ok:
-            msg = "已手动停止" if self.stop_event.is_set() else "登录失败或超时：%s" % who
-            self.result = (False, msg)
-            log("[错误] %s" % self.result[1])
-            return
-        log("[会话] 已登录：%s" % who)
-
-        # 2) 预热：开抢前 lead 分钟登录并停在车票列表页（到点只做 预订→提交）
+        # 1) 定时任务先等到预热窗口。旧流程在任务创建时就冷启无头浏览器做
+        # 一次 check_session，几小时后预热又冷启一次；前者会占住浏览器锁并
+        # 拖慢同时启动的即时任务。预热本身会完成完整登录/下单票据校验，
+        # 所以定时任务不再提前重复校验。
         st = parse_dt(lc.get("start_time"))
         warm = None
         lead = 0
@@ -374,7 +560,12 @@ class Grabber(threading.Thread):
             log("[预热] 距开抢较久，%s 开始登录预热" % _wa.strftime("%H:%M:%S"))
             if self.stop_event.wait((_wa - datetime.now()).total_seconds()):
                 return
-        if lead > 0 and st and datetime.now() < st:
+
+        warm_window = bool(lead > 0 and st and datetime.now() < st)
+        session_checked = False
+        ok, who = False, ""
+        retry_warm_after_login = False
+        if warm_window:
             warm_info = {
                 "train_code": trains[0] if trains else "?",
                 "from_code": fc, "from_name": from_,
@@ -386,9 +577,78 @@ class Grabber(threading.Thread):
                                              wait_code=(trains[0] if trains else None),
                                              stop_event=self.stop_event)
                 log("[预热] 预热就绪，浏览器保持在线，等待 %s 到点立即下单" % st.strftime("%H:%M:%S"))
+                # warm_up 已用同一个浏览器同时核对登录态和 checkUser 下单票据。
+                # 再调用一次无头 check_session 只会重复冷启动，不会增加保障。
+                session_checked = True
+                ok, who = True, "预热已校验"
             except Exception as e:
                 log("[预热] 预热失败（%s），到点改用普通下单流程" % e)
                 warm = None
+                retry_warm_after_login = browser_order.session_failure_is_permanent(str(e))
+                if not retry_warm_after_login:
+                    # 网络/风控等瞬时失败不在开抢前反复弹登录或阻塞等待；
+                    # 到点后由真实下单链重新校验并决定是否继续。
+                    session_checked = True
+                    ok, who = True, "预热暂不可用，到点复核"
+
+        # 2) 无预热、已过预热窗口，或预热明确发现会话失效时，才走独立
+        # 会话校验；多任务并发时仍串行，避免同时操作同一个浏览器。
+        if not session_checked:
+            log("[会话] 正在校验登录状态…（复用本机登录信息，全程无浏览器窗口）")
+            with _SESSION_LOCK:
+                ok, who = False, ""
+                for attempt in range(60):
+                    if self.stop_event.is_set():
+                        break
+                    if browser_order.busy():
+                        # 多任务并行：另一任务正占着浏览器（预热/下单/登录）。
+                        # 抢锁超时 ≠ 未登录——等对方放锁再试，别把自己的任务误杀。
+                        log("[会话] 浏览器被其他任务占用，15 秒后再试（已等 %d 次）" % (attempt + 1))
+                        if self.stop_event.wait(15):
+                            break
+                        continue
+                    try:
+                        ok, who = browser_order.check_session()
+                        break
+                    except Exception as e:
+                        if browser_order.busy():
+                            # 竞态：busy() 探完到拿锁之间被其他任务抢先——回到等待
+                            continue
+                        log("[错误] 会话校验失败：%s" % e)
+                        ok, who = False, str(e)
+                        break
+                if not self.stop_event.is_set() and not ok:
+                    log("[会话] 当前未登录（%s），尝试拉起登录窗口，请在浏览器里完成登录…" % who)
+                    try:
+                        browser_order.login(timeout_sec=240, stop_event=self.stop_event,
+                                            lock_timeout=120)
+                        if not self.stop_event.is_set():
+                            ok, who = browser_order.check_session()
+                    except Exception as e:
+                        log("[错误] 登录过程异常：%s" % e)
+            if not ok:
+                msg = "已手动停止" if self.stop_event.is_set() else "登录失败或超时：%s" % who
+                self.result = (False, msg)
+                log("[错误] %s" % self.result[1])
+                return
+            log("[会话] 已登录：%s" % who)
+
+        # 预热因明确会话失效而失败、随后重新登录成功时，若仍在预热窗口内，
+        # 再建立一次在线现场；这样登录凭证可立即用于开抢，不必等到点冷启动。
+        if (warm_window and warm is None and retry_warm_after_login
+                and ok and not self.stop_event.is_set() and datetime.now() < st):
+            try:
+                warm = browser_order.warm_up(warm_info, date, headless=False,
+                                             wait_code=(trains[0] if trains else None),
+                                             stop_event=self.stop_event)
+                log("[预热] 重新登录完成，预热已恢复")
+            except Exception as e:
+                log("[预热] 重新登录后预热仍失败（%s），到点改用普通下单流程" % e)
+                warm = None
+
+        # 3) 等到开抢时刻。无论预热成功还是到点走普通下单，都只在时间到达后
+        # 才进入查询/提交，绝不提前消耗放票接口配额。
+        if warm_window and not self.stop_event.is_set() and datetime.now() < st:
             if self.stop_event.wait((st - datetime.now()).total_seconds()):
                 if warm is not None:
                     try:
@@ -397,13 +657,11 @@ class Grabber(threading.Thread):
                         pass
                 return
 
-        # 3) 抢票主循环
-        try:
-            poll = max(1.0, float(lc.get("poll_seconds") or 3))
-        except (TypeError, ValueError):
-            # 手改 grab_tasks.json 写坏轮询间隔：不能让它终结抢票线程
-            poll = 3.0
+        # 4) 抢票主循环
+        # 手改 grab_tasks.json 写坏轮询间隔时回落到 1 秒，不能终结抢票线程。
+        poll = normalize_poll_seconds(lc.get("poll_seconds"))
         n = 0
+        query_fail_streak = 0
         last_target = None   # (车次, 席别)：同一目标连续失败计数用
         fail_streak = 0
         busy_n = 0           # 系统繁忙连续次数，用于冷却退避
@@ -441,13 +699,18 @@ class Grabber(threading.Thread):
         try:
             while not self.stop_event.is_set():
                 n += 1
+                round_started = time.monotonic()
                 try:
                     rows = ticket.query_tickets(fc, tc, date, purpose=purpose_of(lc))
                 except Exception as e:
-                    log("[错误] 余票查询失败：%s（%s 秒后重试）" % (e, int(poll)))
-                    if self.stop_event.wait(poll):
+                    query_fail_streak += 1
+                    wait_s = max(poll_wait_seconds(round_started, poll),
+                                 query_failure_wait_seconds(poll, query_fail_streak))
+                    log("[错误] 余票查询失败：%s（%s 秒后重试）" % (e, int(wait_s)))
+                    if self.stop_event.wait(wait_s):
                         break
                     continue
+                query_fail_streak = 0
 
                 info, seat, seat_rank = None, None, None
                 by_code = {}
@@ -739,9 +1002,9 @@ class Grabber(threading.Thread):
                 busy_n = 0  # 本轮无下单繁忙：复位退避，恢复正常轮询节奏
                 exc_key, exc_streak = None, 0  # 完整空轮询一轮：异常 streak 断开
                 if n % 4 == 1 or n == 1:
-                    log("[运行] 第 %d 轮无票（%s %s %s），%s 秒后再查" % (
+                    log("[运行] 第 %d 轮无票（%s %s %s），按 %s 秒节拍查询" % (
                         n, date, "/".join(trains) or "全部车次", from_ + "→" + to_, int(poll)))
-                if self.stop_event.wait(poll):
+                if self.stop_event.wait(poll_wait_seconds(round_started, poll)):
                     break
         finally:
             if warm is not None:

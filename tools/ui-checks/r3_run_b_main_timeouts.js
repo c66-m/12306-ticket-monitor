@@ -1,19 +1,20 @@
 // Run B：生产 electron/main.js（require 进本进程）+ 假 python（PYTHON 环境变量），
 // 断言 R3 第 1 条（pyCall 超时语义/放宽/迟到丢弃）与第 2 条 stderr 行缓冲部分。
 const { app, BrowserWindow } = require("electron");
+const { log, error } = require("./safe-log");
 require("/home/hatch/workspace/12306-worktrees/refactor-p4b/electron/main.js");
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const results = [];
 function rec(name, ok, detail) {
   results.push({ name, ok: !!ok });
-  console.log((ok ? "PASS" : "FAIL") + " | " + name + " | " + (detail || ""));
+  log((ok ? "PASS" : "FAIL") + " | " + name + " | " + (detail || ""));
 }
 
 app.whenReady().then(async () => {
   await wait(1800);
   const win = BrowserWindow.getAllWindows()[0];
-  if (!win) { console.error("no window"); app.exit(2); return; }
+  if (!win) { error("no window"); app.exit(2); return; }
   const js = (e) => win.webContents.executeJavaScript(e);
   await wait(2200); // stderr 脚本在 0.8/1.5/2.2s 写完（相对 python 启动）
 
@@ -50,6 +51,6 @@ app.whenReady().then(async () => {
   rec("B1 迟到响应丢弃后主进程仍可用", alive === "ok", alive);
 
   const fails = results.filter((r) => !r.ok).length;
-  console.log("SUMMARY pass=" + (results.length - fails) + "/" + results.length);
+  log("SUMMARY pass=" + (results.length - fails) + "/" + results.length);
   app.exit(fails ? 1 : 0);
-}).catch((e) => { console.error("HARNESS ERROR", e); app.exit(2); });
+}).catch((e) => { error("HARNESS ERROR", e); app.exit(2); });

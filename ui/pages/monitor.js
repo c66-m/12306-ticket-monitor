@@ -5,7 +5,10 @@ import { toast } from "../components/toast.js";
 import { openModal, confirmBox } from "../components/modal.js";
 import { showDD } from "../components/dd.js";
 import { stationInput, bindStation, resolveStation } from "../components/station.js";
+import { icon } from "../components/icons.js";
+import { pageHeader, emptyState } from "../components/ui.js";
 import { refreshPax } from "./pax.js";
+import { flipList, roll, setLoading, bounceSymbol } from "../components/motion.js";
 
 
 // ================= 监控页 =================
@@ -18,18 +21,18 @@ export function resultCardInner() {
   const toV = r ? r.to.name : "";
   const head = '<div class="sec-head"><h3>车次查询</h3>' +
     (r ? '<span class="more">' + esc(r.from.name) + " → " + esc(r.to.name) + " · " + r.trains.length + " 趟</span>" +
-        '<button class="btn btn-mini btn-ghost" id="mQClear">✕ 清空</button>'
+        '<button class="btn btn-mini btn-ghost" id="mQClear">' + icon("close") + "<span>清空</span></button>"
       : '<span class="more">' + (pf ? "已选「" + esc(pf.name) + "」，再选到达站" : "选站 → 查票") + "</span>") +
     "</div>";
-  // 单行紧凑查询条：站A ⇄ 站B 日期 查票（贴卡片头部，结果区紧随其后）
-  const bar = '<div class="trip-bar">' + stationInput("qf", fromV) +
-    '<button class="btn btn-mini btn-ghost" id="mQSwap" title="交换出发 / 到达站">⇄</button>' +
-    stationInput("qt", toV) +
-    '<input type="date" id="mQDate" value="' + esc((r && r.date) || today) + '">' +
-    '<button class="btn btn-mini btn-call" id="mQGo">🔍</button></div>';
+  // 两行查询条：窄列里站名仍保有足够宽度，日期与查票按钮独占第二行。
+  const bar = '<div class="trip-bar"><div class="trip-route">' + stationInput("qf", fromV) +
+    '<button class="btn btn-mini btn-ghost" id="mQSwap" title="交换出发 / 到达站" aria-label="交换出发与到达站">' + icon("swap") + "</button>" +
+    stationInput("qt", toV) + '</div><div class="trip-date">' +
+    '<input type="date" id="mQDate" aria-label="车次查询日期" value="' + esc((r && r.date) || today) + '">' +
+    '<button class="btn btn-mini btn-call" id="mQGo" title="查询余票" aria-label="查询余票">' + icon("search") + "<span>查询</span></button></div></div>";
   if (!r) {
     return head + bar +
-      '<div class="empty-hint"><div class="big">🔎</div>' +
+      '<div class="empty-hint"><div class="big">' + icon("radar") + "</div>" +
       '<p>' + (pf ? '已选出发站「<b>' + esc(pf.name) + '</b>」，填到达站后点「查票」' : "在上面填出发站与到达站（拼音 / 简拼 / 站名）") + "</p>" +
       '<p class="muted">也可用顶部搜索框逐段选站 · 官方免登录接口</p></div>';
   }
@@ -63,7 +66,8 @@ export function mountResultCard(root) {
     const to = await resolveStation(root, "qt");
     if (!to) return toast("到达站没匹配上，换个写法试试", "err");
     if (from.code === to.code) return toast("出发站和到达站不能相同", "err");
-    runSearch(from, to, "", date);
+    setLoading(go, true);   // v4: 查询期间按钮进入 loading（spinner）
+    try { await runSearch(from, to, "", date); } finally { setLoading(go, false); }
   };
   bindTrainButtons(root);
 }
@@ -119,33 +123,34 @@ export function statbarHtml() {
   return '<div class="s"><b class="run">' + nRun + "</b><span>监控中</span></div><span class='sep'></span>" +
     '<div class="s"><b class="ok">' + nHit + "</b><span>已抢到</span></div><span class='sep'></span>" +
     '<div class="s"><b>' + nPause + "</b><span>已暂停</span></div><span class='sep'></span>" +
-    (nAmb ? '<div class="s" id="mAmb" style="cursor:pointer" title="' + (S.ambOnly ? "正在只看待核对任务，点击取消过滤" : "点击只看待核对任务") + '"><b class="warn">' + nAmb + "</b><span>待核对</span></div><span class='sep'></span>" : "") +
+    (nAmb ? '<button class="s metric-toggle" id="mAmb" type="button" title="' + (S.ambOnly ? "正在只看待核对任务，点击取消过滤" : "点击只看待核对任务") + '"><b class="warn">' + nAmb + "</b><span>待核对</span></button><span class='sep'></span>" : "") +
     '<div class="s"><b>' + ts.length + "</b><span>全部任务</span></div>" +
-    (dirty ? '<span class="sep"></span><div class="s"><b class="warn">!</b><span>存在空任务</span></div>' : "") +
-    (S.engineRunning ? '<span class="sep"></span><div class="s"><b class="run">●</b><span>引擎运行中</span></div>' : "") +
+    (dirty ? '<span class="sep"></span><div class="s"><span class="stat-symbol warn" aria-hidden="true">' + icon("alert") + '</span><span>存在空任务</span></div>' : "") +
+    (S.engineRunning ? '<span class="sep"></span><div class="s"><span class="stat-symbol run" aria-hidden="true">' + icon("radar") + '</span><span>引擎运行中</span></div>' : "") +
     '<div class="actions">' +
-    '<button class="btn btn-pill btn-ghost" id="mPauseAll">⏸ 全部暂停</button>' +
-    '<button class="btn btn-pill btn-ghost" id="mResumeAll">▶ 全部恢复</button>' +
-    '<button class="btn btn-pill ' + (S.engineRunning ? "btn-ghost" : "btn-call") + '" id="mToggle">' + (S.engineRunning ? "■ 停止引擎" : "▶ 启动引擎") + "</button>" +
-    '<button class="btn btn-pill btn-call" id="mNew">＋ 新建任务</button>' +
+    '<button class="btn btn-pill btn-ghost" id="mPauseAll">' + icon("pause") + "<span>全部暂停</span></button>" +
+    '<button class="btn btn-pill btn-ghost" id="mResumeAll">' + icon("play") + "<span>全部恢复</span></button>" +
+    '<button class="btn btn-pill ' + (S.engineRunning ? "btn-ghost" : "btn-tint") + '" id="mToggle">' + icon(S.engineRunning ? "stop" : "play") + "<span>" + (S.engineRunning ? "停止引擎" : "启动引擎") + "</span></button>" +
+    '<button class="btn btn-pill btn-call" id="mNew">' + icon("plus") + "<span>新建任务</span></button>" +
     "</div>";
 }
 
 // 监控页任务列表上方的搜索框（从顶栏搬来）：两段式选站查票 / 页签跳转 / 任务过滤
 export function searchBoxHtml() {
   return '<div class="search-wrap" id="searchWrap">' +
-    '<span class="si">🔍</span>' +
-    '<input id="globalSearch" autocomplete="off" spellcheck="false" placeholder="输入站名（长葛 / changge / zge）→ 自动查余票">' +
-    '<span class="sk">↵</span>' +
-    '<div class="search-dd hidden" id="searchDD"></div></div>';
+    '<span class="si" aria-hidden="true">' + icon("search") + "</span>" +
+    '<input id="globalSearch" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="searchDD" aria-label="站名搜索：输入站名或拼音自动查余票" autocomplete="off" spellcheck="false" placeholder="输入站名（长葛 / changge / zge）→ 自动查余票">' +
+    '<span class="sk" aria-hidden="true">' + icon("returnKey") + "</span>" +
+    '<div class="search-dd hidden" id="searchDD" role="listbox" aria-label="搜索建议"></div></div>';
 }
 
 export function taskRowsHtml() {
   const rows = S.monitor
     .filter((t) => !S.ambOnly || t.status === "ambiguous")
     .map((t) => taskRow(t, S.mgr)).join("");
-  return rows || '<div class="muted" style="padding:22px;text-align:center">' +
-    (S.monitor.length ? "无匹配任务" : "暂无任务，点「＋ 新建任务」") + "</div>";
+  return rows || (S.monitor.length
+    ? emptyState("search", "无匹配任务", "换个关键词试试")
+    : emptyState("ticket", "还没有监控任务", "点右上角「新建任务」开始监控余票"));
 }
 
 export function mgrBarInner() {
@@ -157,15 +162,16 @@ export function mgrBarInner() {
 
 export function renderMonitor(root) {
   root.innerHTML =
+    pageHeader("直接抢票", "查询实时余票、监控区间并控制下单引擎") +
     '<div class="statbar" id="mStat">' + statbarHtml() + "</div>" +
     '<div class="grid">' +
-    '<div class="col"><div class="card glass glass-surface grow">' +
-    '<div class="sec-head"><h3>任务列表</h3><span class="mgr-link' + (S.mgr ? " on" : "") + '" id="mMgrBtn">' + (S.mgr ? "✓ 完成" : "管理") + "</span></div>" +
+    '<div class="col"><div class="card grow">' +
+    '<div class="sec-head"><h3>任务列表</h3><button type="button" class="mgr-link' + (S.mgr ? " on" : "") + '" id="mMgrBtn">' + (S.mgr ? "完成" : "管理") + "</button></div>" +
     searchBoxHtml() +
     '<div class="mgr-bar' + (S.mgr ? "" : " hidden") + '" id="mMgrBar">' + (S.mgr ? mgrBarInner() : "") + "</div>" +
-    '<div class="tasks" id="mTasks">' + taskRowsHtml() + "</div>" +
+    '<div class="tasks" id="mTasks" role="list">' + taskRowsHtml() + "</div>" +
     "</div></div>" +
-    '<div class="col"><div class="card glass glass-surface grow" id="mResultCard">' + resultCardInner() + "</div></div>" +
+    '<div class="col"><div class="card grow" id="mResultCard">' + resultCardInner() + "</div></div>" +
     "</div>";
   bindStatbar();
   bindMgr();
@@ -185,9 +191,22 @@ export function updateMonitorView() {
   if (sig === _monitorSig) return;
   _monitorSig = sig;
   const st = $("#mStat");
-  if (st) { st.innerHTML = statbarHtml(); bindStatbar(); }
+  if (st) {
+    // v3 动效：数字变化走 Roll 槽（旧值滑出/新值滑入）。
+    const olds = [...st.querySelectorAll(".statbar .s b")].map((b) => b.textContent);
+    st.innerHTML = statbarHtml();
+    bindStatbar();
+    [...st.querySelectorAll(".statbar .s b")].forEach((b, i) => {
+      const nu = b.textContent, old = olds[i];
+      if (old === undefined || old === nu) return;
+      const dir = /^\d+$/.test(nu) && /^\d+$/.test(old) ? (Number(nu) >= Number(old) ? 1 : -1) : 1;
+      b.innerHTML = '<span class="roll-r">' + old + "</span>";
+      delete b._v;
+      roll(b, nu, dir);
+    });
+  }
   const b = $("#mMgrBtn");
-  if (b) { b.textContent = S.mgr ? "✓ 完成" : "管理"; b.classList.toggle("on", S.mgr); }
+  if (b) { b.textContent = S.mgr ? "完成" : "管理"; b.classList.toggle("on", S.mgr); }
   const bar = $("#mMgrBar");
   if (bar) {
     bar.classList.toggle("hidden", !S.mgr);
@@ -195,7 +214,11 @@ export function updateMonitorView() {
     bindMgr();
   }
   const tk = $("#mTasks");
-  if (tk) { tk.innerHTML = taskRowsHtml(); bindTaskRows(tk.parentElement); }
+  if (tk) {
+    // v3 动效：任务行重排走 FLIP（只动 transform，不动 layout）
+    flipList(tk, () => { tk.innerHTML = taskRowsHtml(); }, { selector: ".task", keyAttr: "data-name" });
+    bindTaskRows(tk.parentElement);
+  }
   const rc = $("#mResultCard");
   if (rc) { rc.innerHTML = resultCardInner(); mountResultCard(rc); }
 }
@@ -295,6 +318,39 @@ export function toggleMgrSel(name) {
   if (ds) ds.disabled = !S.mgrSel.length;
 }
 
+function taskMenuItems(t, name) {
+  const items = [];
+  if (["monitoring", "retrying"].includes(t.status)) {
+    items.push({ label: "暂停", fn: () => setTask(name, "paused", "手动暂停") });
+  } else {
+    items.push({ label: "恢复", fn: () => setTask(name, "monitoring", "手动恢复") });
+  }
+  items.push({ label: "取消", fn: () => setTask(name, "cancelled", "手动取消") });
+  if (t.status === "paused") items.push({ label: "编辑", fn: () => openMonitorTaskForm(t) });
+  items.push({
+    label: "删除",
+    danger: true,
+    fn: async () => {
+      // 带 uid：同名任务（编辑 bug 留下的重复）按名字删只会删到第一条
+      if (await confirmBox("删除任务", "确定删除「" + t.name + "」？")) {
+        await call("deleteTask", { uid: t.uid, name });
+        toast("已删除");
+        refreshMonitor();
+      }
+    },
+  });
+  return items;
+}
+
+function openTaskMenu(t, x, y, opener) {
+  if (!t) return;
+  showDD(taskMenuItems(t, t.name), x, y, {
+    opener,
+    restoreFocus: opener,
+    label: t.name + " 的操作",
+  });
+}
+
 export function bindTaskRows(root) {
   root.querySelectorAll(".task").forEach((el) => {
     const name = el.dataset.name;
@@ -302,19 +358,21 @@ export function bindTaskRows(root) {
     el.oncontextmenu = (e) => {
       e.preventDefault();
       if (S.mgr || !t) return;
-      const items = [];
-      if (["monitoring", "retrying"].includes(t.status)) items.push({ i: 0, label: "⏸ 暂停", fn: () => setTask(name, "paused", "手动暂停") });
-      else items.push({ i: 0, label: "▶ 恢复", fn: () => setTask(name, "monitoring", "手动恢复") });
-      items.push({ i: 1, label: "✕ 取消", fn: () => setTask(name, "cancelled", "手动取消") });
-      if (t.status === "paused") items.push({ i: 2, label: "✎ 编辑", fn: () => openMonitorTaskForm(t) });
-      items.push({ i: 3, label: "🗑 删除", danger: true, fn: async () => {
-        // 带 uid：同名任务（编辑 bug 留下的重复）按名字删只会删到第一条
-        if (await confirmBox("删除任务", "确定删除「" + t.name + "」？")) { await call("deleteTask", { uid: t.uid, name }); toast("已删除"); refreshMonitor(); }
-      } });
-      showDD(items, e.clientX, e.clientY);
+      openTaskMenu(t, e.clientX, e.clientY, el);
     };
-    el.ondblclick = () => { if (!S.mgr && t) openMonitorTaskForm(t); };
+    el.ondblclick = (e) => {
+      if (!S.mgr && t && !e.target.closest("button, input")) openMonitorTaskForm(t);
+    };
     el.onclick = (e) => {
+      if (!S.mgr) {
+        const more = e.target.closest(".tk-more");
+        if (more) {
+          e.stopPropagation();
+          const r = more.getBoundingClientRect();
+          openTaskMenu(t, r.right - 188, r.bottom + 4, more);
+          return;
+        }
+      }
       // T1：行尾暂停/恢复按钮（管理模式不渲染按钮，此分支只在非管理模式生效）
       if (!S.mgr) {
         const b = e.target.closest(".tk-pause");
@@ -327,6 +385,28 @@ export function bindTaskRows(root) {
       }
       if (e.target.tagName === "INPUT") e.preventDefault();
       toggleMgrSel(name);
+    };
+    el.onkeydown = (e) => {
+      if (e.target !== el || !t) return;
+      if (S.mgr) {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          toggleMgrSel(name);
+        }
+        return;
+      }
+      if (e.key === "Enter") {
+        e.preventDefault();
+        openMonitorTaskForm(t);
+      } else if (e.key === " ") {
+        e.preventDefault();
+        const mon = ["monitoring", "retrying"].includes(t.status);
+        setTask(name, mon ? "paused" : "monitoring", mon ? "手动暂停" : "手动恢复");
+      } else if (e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) {
+        e.preventDefault();
+        const r = el.getBoundingClientRect();
+        openTaskMenu(t, r.left + Math.min(180, r.width / 2), r.top + 32, el);
+      }
     };
   });
 }
@@ -346,23 +426,30 @@ export function taskRow(t, mgr) {
     ["monitoring", "retrying"].includes(st) ? "run" : "pause";
   const label = st === "success" ? "已抢到" : t.status_label;
   const route = (t.from && t.to) ? t.from + " → " + t.to : "空任务（无区间）";
+  const nameHasRoute = !!(t.from && t.to && String(t.name || "").includes(t.from) && String(t.name || "").includes(t.to));
   const sub = [t.dates && t.dates.length ? t.dates.join("/") : "", t.trains.join(" ") || "", t.seat_types.join(" ") || ""].filter(Boolean).join(" · ");
-  // T1：行尾徽章（● 监控中 / ○ 未监控）+ 暂停/恢复按钮；管理模式不渲染，避免和勾选打架
+  // T1：行尾状态点 + 暂停/恢复按钮；管理模式不渲染，避免和勾选打架
   const mon = ["monitoring", "retrying"].includes(st);
-  const monBadge = mgr ? "" :
-    '<span class="mon-badge' + (mon ? " on" : "") + '">' + (mon ? "● 监控中" : "○ 未监控") + "</span>";
   // 「仅提醒」标：auto_order=false 的任务命中余票只记历史+发邮件，不下单
   // （老任务常存成 false，之前界面上完全看不出来 → 用户以为"有票没反应"）
   const ordBadge = (mgr || t.auto_order !== false) ? "" :
     '<span class="no-order" title="未开自动下单：命中余票只记录并邮件提醒，不会下单">仅提醒</span>';
   const pauseBtn = mgr ? "" :
-    '<button class="btn btn-mini ' + (mon ? "btn-ghost" : "btn-call") + ' tk-pause" data-act="' + (mon ? "pause" : "resume") + '" data-name="' + esc(t.name) + '" title="' + (mon ? "暂停监控" : "恢复监控") + '">' + (mon ? "⏸ 暂停" : "▶ 恢复") + "</button>";
-  return '<div class="task' + (mgr ? " mgr" : "") + (mgr && S.mgrSel.includes(t.name) ? " sel" : "") + '" data-name="' + esc(t.name) + '">' +
-    (mgr ? '<input type="checkbox" class="tk-check" tabindex="-1"' + (S.mgrSel.includes(t.name) ? " checked" : "") + ">" : "") +
+    '<button class="btn btn-mini ' + (mon ? "btn-ghost" : "btn-tint") + ' tk-pause" type="button" data-act="' + (mon ? "pause" : "resume") +
+    '" data-name="' + esc(t.name) + '" title="' + (mon ? "暂停监控" : "恢复监控") + '">' + icon(mon ? "pause" : "play") +
+    "<span>" + (mon ? "暂停" : "恢复") + "</span></button>";
+  const moreBtn = mgr ? "" :
+    '<button class="icon-btn tk-more" type="button" title="更多操作" aria-label="更多操作：' + esc(t.name) + '" aria-haspopup="menu">' +
+    icon("ellipsis") + "</button>";
+  return '<div class="task' + (mgr ? " mgr" : "") + (mgr && S.mgrSel.includes(t.name) ? " sel" : "") +
+    '" role="listitem" tabindex="0" aria-label="' + esc(t.name + "，" + label + "。Enter 编辑，空格切换监控，Shift+F10 打开操作菜单") +
+    '" data-name="' + esc(t.name) + '">' +
+    (mgr ? '<input type="checkbox" class="tk-check" aria-label="选择 ' + esc(t.name) + '"' + (S.mgrSel.includes(t.name) ? " checked" : "") + ">" : "") +
     '<span class="train-no">' + esc(t.trains[0] || "—") + "</span>" +
-    '<div class="route"><div class="line"><b>' + esc(t.name) + '</b><span class="arrow">→</span><span>' + esc(route) + "</span></div>" +
+    '<div class="route"><div class="line"><b>' + esc(t.name) + "</b>" +
+    (nameHasRoute ? "" : '<span class="arrow">→</span><span>' + esc(route) + "</span>") + "</div>" +
     '<div class="sub">' + (esc(sub) || "（无配置）") + (t.message ? " · " + esc(t.message) : "") + "</div></div>" +
-    ordBadge + monBadge + pauseBtn +
+    ordBadge + pauseBtn + moreBtn +
     '<span class="status ' + cls + '">' + esc(label) + "</span></div>";
 }
 
@@ -378,30 +465,30 @@ export async function openMonitorTaskForm(edit) {
   // 状态必须就是最终行为，想只提醒就自己取消勾选。
   const autoOn = isEdit ? t.auto_order !== false : true;
   const { modal, close } = openModal(
-    "<h3>" + (isEdit ? "编辑任务" : "新建" + PAGES.monitor.title + "任务") + "</h3>" +
-    '<div class="mt-top"><div class="form-row grow"><label>出发站</label>' + stationInput("from", t.from) + "</div>" +
-    '<div class="form-row grow"><label>到达站</label>' + stationInput("to", t.to) + "</div></div>" +
-    '<div class="form-row"><label>车次（逗号分隔，可点查询选车）</label>' +
+    '<div class="modal-head"><h3>' + (isEdit ? "编辑任务" : "新建" + PAGES.monitor.title + "任务") + "</h3></div>" +
+    '<div class="mt-top"><div class="form-row grow"><label for="station-input-from">出发站</label>' + stationInput("from", t.from) + "</div>" +
+    '<div class="form-row grow"><label for="station-input-to">到达站</label>' + stationInput("to", t.to) + "</div></div>" +
+    '<div class="form-row"><label for="fTrains">车次（逗号分隔，可点查询选车）</label>' +
     '<div class="mt-qrow"><input id="fTrains" placeholder="K225, K1969（可留空 = 全部）" value="' + esc((t.trains || []).join(",")) + '">' +
-    '<button class="btn btn-call mt-qbtn" id="fQuery" title="按出发/到达站与开始日期查询余票">🔍 查询</button></div>' +
+    '<button class="btn btn-call mt-qbtn" id="fQuery" title="按出发/到达站与开始日期查询余票">' + icon("search") + "<span>查询</span></button></div>" +
     '<div class="mt-qresult hidden" id="fQResult"></div></div>' +
     '<div class="form-grid">' +
-    '<div class="form-row"><label>开始日期</label><input type="date" id="fD1" value="' + esc(t.dates && t.dates[0] || localDate()) + '"></div>' +
-    '<div class="form-row"><label>结束日期（跨度 ≤ 5 天）</label><input type="date" id="fD2" value="' + esc(t.dates && t.dates[t.dates.length - 1] || "") + '"></div>' +
+    '<div class="form-row"><label for="fD1">开始日期</label><input type="date" id="fD1" value="' + esc(t.dates && t.dates[0] || localDate()) + '"></div>' +
+    '<div class="form-row"><label for="fD2">结束日期（跨度 ≤ 5 天）</label><input type="date" id="fD2" value="' + esc(t.dates && t.dates[t.dates.length - 1] || "") + '"></div>' +
     "</div>" +
-    '<div class="form-row"><label>席别</label><div class="check-row" id="fSeats">' + SEAT_CHOICES.map((s) =>
+    '<div class="form-row"><span class="form-group-label" id="fSeatsLabel">席别</span><div class="check-row" id="fSeats" role="group" aria-labelledby="fSeatsLabel">' + SEAT_CHOICES.map((s) =>
       '<label class="check' + ((t.seat_types || []).includes(s) ? " on" : "") + '"><input type="checkbox" value="' + esc(s) + '"' + ((t.seat_types || []).includes(s) ? " checked" : "") + ">" + esc(s) + "</label>").join("") + "</div></div>" +
-    '<div class="form-row"><label>首选席别（可选，如 硬座>硬卧）</label><input id="fPri" placeholder="不填 = 按勾选顺序" value="' + esc(t.seat_priority || "") + '"><div class="feedback" id="fPriFb"></div></div>' +
-    '<div class="form-row"><label>乘车人</label><div class="check-row" id="fPax">' +
+    '<div class="form-row"><label for="fPri">首选席别（可选，如 硬座>硬卧）</label><input id="fPri" placeholder="不填 = 按勾选顺序" value="' + esc(t.seat_priority || "") + '"><div class="feedback" id="fPriFb"></div></div>' +
+    '<div class="form-row"><span class="form-group-label" id="fPaxLabel">乘车人</span><div class="check-row" id="fPax" role="group" aria-labelledby="fPaxLabel">' +
     S.pax.map((p) => '<label class="check' + ((t.passengers || []).includes(p.name) ? " on" : "") + '"><input type="checkbox" value="' + esc(p.name) + '"' + ((t.passengers || []).includes(p.name) ? " checked" : "") + ">" + esc(p.name) + "</label>").join("") +
     (S.pax.length ? "" : '<span class="muted">暂无乘车人</span>') + "</div></div>" +
     '<div class="form-grid">' +
-    '<div class="form-row"><label>优先级 (1-10)</label><input type="number" id="fPrio" min="1" max="10" value="' + esc(t.priority || 5) + '"></div>' +
-    '<div class="form-row"><label>票种</label><select id="fPurpose"><option value="ADULT"' + ((t.purpose || "ADULT") === "ADULT" ? " selected" : "") + '>成人票</option><option value="0X00"' + ((t.purpose || "") === "0X00" ? " selected" : "") + '>学生票</option></select></div>' +
+    '<div class="form-row"><label for="fPrio">优先级 (1-10)</label><input type="number" id="fPrio" min="1" max="10" value="' + esc(t.priority || 5) + '"></div>' +
+    '<div class="form-row"><label for="fPurpose">票种</label><select id="fPurpose"><option value="ADULT"' + ((t.purpose || "ADULT") === "ADULT" ? " selected" : "") + '>成人票</option><option value="0X00"' + ((t.purpose || "") === "0X00" ? " selected" : "") + '>学生票</option></select></div>' +
     "</div>" +
     // 放进 .check-row：选中态由 :636 的通用绑定负责，无需额外事件代码
-    '<div class="form-row"><label>自动下单</label><div class="check-row"><label class="check' + (autoOn ? " on" : "") + '" id="fAuto" title="关掉后命中余票只记录并发提醒邮件，不会真的下单"><input type="checkbox"' + (autoOn ? " checked" : "") + ">命中余票就直接下单</label></div></div>" +
-    '<div class="form-actions"><button class="btn btn-ghost" id="fCancel">取消</button>' +
+    '<div class="form-row"><span class="form-group-label" id="fAutoLabel">自动下单</span><div class="check-row" role="group" aria-labelledby="fAutoLabel"><label class="check' + (autoOn ? " on" : "") + '" id="fAuto" title="关掉后命中余票只记录并发提醒邮件，不会真的下单"><input type="checkbox"' + (autoOn ? " checked" : "") + ">命中余票就直接下单</label></div></div>" +
+    '<div class="form-actions modal-footer-actions"><button class="btn btn-ghost" id="fCancel">取消</button>' +
     '<button class="btn btn-call" id="fSave">' + (isEdit ? "保存" : "创建") + "</button></div>");
 
   modal.querySelector("#fCancel").onclick = close;
@@ -446,18 +533,24 @@ export async function openMonitorTaskForm(edit) {
         // 已选车次渲染黑色边框标记（.sel），与 fTrains 输入框保持一致
         const picked = (modal.querySelector("#fTrains").value || "").split(/[,，\s]+/).filter(Boolean)
           .map((x) => x.toUpperCase()).includes(tr.trainCode);
-        return '<div class="train mt-train' + (picked ? " sel" : "") + '" data-code="' + esc(tr.trainCode) + '" title="点击选择/取消车次">' +
-          '<div class="top"><span class="no">' + esc(tr.trainCode) + '</span><span class="dur">' + esc(tr.startTime) + " → " + esc(tr.arriveTime) + "</span></div>" +
+        return '<div class="train mt-train' + (picked ? " sel" : "") + '" data-code="' + esc(tr.trainCode) + '">' +
+          '<button type="button" class="mt-train-pick" aria-pressed="' + String(picked) + '" title="选择或取消车次"><span class="top"><span class="no">' +
+          esc(tr.trainCode) + '</span><span class="dur">' + esc(tr.startTime) + " → " + esc(tr.arriveTime) + "</span></span></button>" +
           '<div class="seats">' + seatChips + "</div></div>";
       }).join("");
-      qRes.querySelectorAll(".mt-train").forEach((el) => el.onclick = () => {
-        const inp = modal.querySelector("#fTrains");
-        const cur = inp.value.split(/[,，\s]+/).filter(Boolean);
-        const i = cur.map((x) => x.toUpperCase()).indexOf(el.dataset.code);
-        if (i < 0) { cur.push(el.dataset.code); el.classList.add("sel"); toast("已加入车次 " + el.dataset.code); }
-        else { cur.splice(i, 1); el.classList.remove("sel"); toast("已移除车次 " + el.dataset.code); }
-        inp.value = cur.join(", ");
-        refreshPri();
+      qRes.querySelectorAll(".mt-train").forEach((el) => {
+        const pick = el.querySelector(".mt-train-pick");
+        pick.onclick = () => {
+          const inp = modal.querySelector("#fTrains");
+          const cur = inp.value.split(/[,，\s]+/).filter(Boolean);
+          const i = cur.map((x) => x.toUpperCase()).indexOf(el.dataset.code);
+          const selected = i < 0;
+          if (selected) { cur.push(el.dataset.code); el.classList.add("sel"); toast("已加入车次 " + el.dataset.code); }
+          else { cur.splice(i, 1); el.classList.remove("sel"); toast("已移除车次 " + el.dataset.code); }
+          pick.setAttribute("aria-pressed", String(selected));
+          inp.value = cur.join(", ");
+          refreshPri();
+        };
       });
     } catch (e) { qRes.innerHTML = '<div class="muted" style="padding:6px 2px">查询失败：' + esc(e.message) + "</div>"; }
   };
@@ -565,7 +658,7 @@ export function trainRowsHtml(trains, opts) {
       '<span class="seat ' + s.state + '">' + esc(s.name) + (s.count ? " " + esc(s.count) : "") + "</span>").join("");
     const more = tr.seats.length > 6 ? '<span class="muted">+' + (tr.seats.length - 6) + "</span>" : "";
     return '<div class="train"><div class="top"><span class="no">' + esc(tr.trainCode) + '</span><span class="dur">' + esc(tr.duration || "") + "</span>" +
-      (opts && !opts.compact ? '<button class="btn btn-mini btn-ghost" data-mon="' + esc(tr.trainCode) + '" style="margin-left:8px">＋监控</button>' : "") + "</div>" +
+      (opts && !opts.compact ? '<button class="btn btn-mini btn-ghost" data-mon="' + esc(tr.trainCode) + '" style="margin-left:8px">' + icon("plus") + "<span>监控</span></button>" : "") + "</div>" +
       '<div class="times">' + esc(tr.startTime) + " → " + esc(tr.arriveTime) + ' <span class="arr">' + esc(tr.toName) + "</span></div>" +
       '<div class="seats">' + seatChips + more + "</div></div>";
   }).join("");
@@ -595,8 +688,11 @@ export async function refreshMonitor(opts) {
   S.monitorBusy = true;
   try {
     const r = await call("listMonitorTasks", undefined, opts);
+    const engineWasRunning = S.engineRunning;
+    const engineInitialized = S._engineInitialized === true;
     S.monitor = r.tasks || [];
     S.engineRunning = !!r.engineRunning;
+    S._engineInitialized = true;
     $("#badge-monitor").textContent = S.monitor.filter((t) => ["monitoring", "retrying"].includes(t.status)).length;
     $("#monitorToggle").classList.toggle("off", !S.engineRunning);
     $("#mtText").textContent = S.engineRunning ? "监控运行中" : "监控未启动";
@@ -604,6 +700,10 @@ export async function refreshMonitor(opts) {
     const ae = document.activeElement;
     const typing = ae && ae.tagName === "INPUT" && !/^(min|max|close|button|submit)$/i.test(ae.type || "");
     if (S.page === "monitor" && !typing) updateMonitorView(); // 局部刷新，保留搜索框与查票结果
+    if (engineInitialized && engineWasRunning !== S.engineRunning) {
+      bounceSymbol($("#monitorToggle"), { lift: 0, scale: 1.035, duration: 360 });
+      bounceSymbol($("#mToggle .ui-icon"), { lift: 2, scale: 1.08, duration: 420 });
+    }
   } catch (e) { /* call 已提示；定时轮询传入 quiet 时不提示、静默等下一轮 */ }
   S.monitorBusy = false;
 }
@@ -619,12 +719,35 @@ export function bindSearch() {
   let timer = null, hits = [], sel = -1;
 
   // .hidden 是 display:none !important，必须走 class 切换
-  const close = () => { dd.classList.add("hidden"); dd.innerHTML = ""; hits = []; sel = -1; };
+  const close = () => {
+    dd.classList.add("hidden");
+    dd.innerHTML = "";
+    hits = [];
+    sel = -1;
+    inp.setAttribute("aria-expanded", "false");
+    inp.removeAttribute("aria-activedescendant");
+  };
+  const setActive = (index) => {
+    if (!hits.length) return;
+    sel = (index + hits.length) % hits.length;
+    dd.querySelectorAll(".it").forEach((el, i) => {
+      const on = i === sel;
+      el.classList.toggle("on", on);
+      el.setAttribute("aria-selected", String(on));
+    });
+    const option = dd.querySelector('[data-i="' + sel + '"]');
+    if (option) {
+      inp.setAttribute("aria-activedescendant", option.id);
+      option.scrollIntoView({ block: "nearest" });
+    }
+  };
   const open = (items) => {
     hits = items; sel = -1;
     dd.innerHTML = items.map((it, i) =>
-      '<div class="it" data-i="' + i + '"><b>' + esc(it.name || it.title) + "</b><i>" + esc(it.hint || "") + "</i></div>").join("");
+      '<div class="it" role="option" aria-selected="false" id="search-opt-' + i + '" data-i="' + i + '"><b>' + esc(it.name || it.title) + "</b><i>" + esc(it.hint || "") + "</i></div>").join("");
     dd.classList.toggle("hidden", !items.length);
+    inp.setAttribute("aria-expanded", String(!!items.length));
+    inp.removeAttribute("aria-activedescendant");
     dd.querySelectorAll(".it").forEach((el) => el.onmousedown = (e) => { e.preventDefault(); pick(Number(el.dataset.i)); });
   };
   const pick = (i) => {
@@ -679,8 +802,12 @@ export function bindSearch() {
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       if (!hits.length) return;
       e.preventDefault();
-      sel = (sel + (e.key === "ArrowDown" ? 1 : -1) + hits.length) % hits.length;
-      dd.querySelectorAll(".it").forEach((el, i) => el.classList.toggle("on", i === sel));
+      setActive(sel + (e.key === "ArrowDown" ? 1 : -1));
+      return;
+    }
+    if ((e.key === "Home" || e.key === "End") && hits.length) {
+      e.preventDefault();
+      setActive(e.key === "Home" ? 0 : hits.length - 1);
       return;
     }
     if (e.key !== "Enter") return;

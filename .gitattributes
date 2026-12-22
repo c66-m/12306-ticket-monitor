@@ -1,0 +1,10 @@
+# 可执行文件与便携包必须逐字节保存，禁止 Git 自动转换换行。
+*.exe binary
+*.dll binary
+*.pyd binary
+*.node binary
+*.ico binary
+*.png binary
+*.jpg binary
+*.zip binary
+release/** binary

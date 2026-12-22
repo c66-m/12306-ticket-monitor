@@ -52,19 +52,22 @@ from rpc import passengers as _rpc_passengers
 from rpc import settings as _rpc_settings
 from rpc import history as _rpc_history
 from rpc import session as _rpc_session
+from rpc import sale as _rpc_sale
 
 from rpc.common import (CONFIG_PATH, _warn, _stream, OUT_LOCK, WRITE, FLUSH, emit, push, reply, STATUS_COLOR, _CONFIG_CORRUPT_WARNED, _STAMP_UNSET, _config_stamp, load_config, load_state, remove_task_from_config, update_config_locked, update_state_locked, delete_task_everywhere, normalize_email_settings, read_history_records, _engine, _engine_lock, _engine_start_lock, _engine_thread, _engine_stop, get_engine, engine_running, start_engine, stop_engine, rpc_shutdown, _mark_running_tasks_paused, _pause_all_tasks_on_startup, _auto_start_engine, _log_tag, log_pump, TASK_DEFAULTS_DEF, _task_defaults, _stream)
 from rpc.tasks import (rpc_list_monitor_tasks, _split_date_input, _req_on, rpc_create_task, _TASK_STATUSES, rpc_set_task_status, rpc_resume_all, rpc_pause_all, rpc_delete_task, rpc_start_engine, rpc_stop_engine)
-from rpc.grab import (PRESALE_DAYS, rpc_save_grab_task, rpc_rename_grab_task, rpc_delete_grab_task, _grabbers, rpc_start_grab, rpc_stop_grab, rpc_grab_ticker, rpc_grab_result, rpc_query_tickets, rpc_seat_priority_feedback, _armed_fired, _armed_prepare_lead, _armed_loop, rpc_search_station, rpc_list_presets, rpc_delete_preset, rpc_save_preset)
+from rpc.grab import (PRESALE_DAYS, rpc_save_grab_task, rpc_rename_grab_task, rpc_delete_grab_task, _grabbers, rpc_start_grab, rpc_stop_grab, rpc_grab_ticker, rpc_grab_result, rpc_query_tickets, rpc_query_transfer, rpc_seat_priority_feedback, _armed_fired, _armed_prepare_lead, _armed_loop, rpc_search_station, rpc_list_presets, rpc_delete_preset, rpc_save_preset)
 from rpc.orders import (_reconcile_update, _reconcile_tick, rpc_push_query_history, rpc_list_history, rpc_reconcile_history)
 from rpc.passengers import (rpc_list_passengers, rpc_passenger_detail, rpc_save_passengers, rpc_12306_passengers)
 from rpc.settings import (rpc_ip_locate, rpc_check_update, rpc_get_settings, rpc_save_settings, rpc_test_email)
 from rpc.history import (rpc_list_problem_logs, rpc_clear_problem_logs)
-from rpc.session import (current_session, _SESSION_CACHE, _SESSION_TTL, reset_session_cache, _probe_browser_session, probe_session, _SESSION_WATCH, _session_watch_step, _session_watch_loop, rpc_check_session, _LOGIN_GUARD, rpc_relogin, rpc_get_account)
+from rpc.session import (current_session, _SESSION_CACHE, _SESSION_TTL, reset_session_cache, _probe_browser_session, probe_session, _SESSION_WATCH, _session_watch_step, _session_watch_loop, rpc_check_session, _LOGIN_GUARD, rpc_relogin, rpc_get_account, rpc_logout)
+from rpc.sale import (rpc_query_sale_dates, rpc_list_sale_reminders, rpc_create_sale_reminder, rpc_delete_sale_reminder, rpc_list_stored_tasks, rpc_save_stored_task, rpc_delete_stored_task, sale_reminder_tick)
 
 
 _RPC_MODULES = (_rpc_common, _rpc_tasks, _rpc_grab, _rpc_orders,
-                _rpc_passengers, _rpc_settings, _rpc_history, _rpc_session)
+                _rpc_passengers, _rpc_settings, _rpc_history, _rpc_session,
+                _rpc_sale)
 
 
 class _FacadeModule(_types.ModuleType):
@@ -106,6 +109,14 @@ METHODS = {
     "grabResult": rpc_grab_result,
     "grabTicker": rpc_grab_ticker,
     "queryTickets": rpc_query_tickets,
+    "queryTransfer": rpc_query_transfer,
+    "querySaleDates": rpc_query_sale_dates,
+    "listSaleReminders": rpc_list_sale_reminders,
+    "createSaleReminder": rpc_create_sale_reminder,
+    "deleteSaleReminder": rpc_delete_sale_reminder,
+    "listStoredTasks": rpc_list_stored_tasks,
+    "saveStoredTask": rpc_save_stored_task,
+    "deleteStoredTask": rpc_delete_stored_task,
     "searchStation": rpc_search_station,
     "seatPriorityFeedback": rpc_seat_priority_feedback,
     "listPresets": rpc_list_presets,
@@ -120,6 +131,7 @@ METHODS = {
     "sync12306Passengers": rpc_12306_passengers,
     "checkSession": rpc_check_session,
     "relogin": rpc_relogin,
+    "logout": rpc_logout,
     "getAccount": rpc_get_account,
     "listHistory": rpc_list_history,
     "reconcileHistory": rpc_reconcile_history,
@@ -151,6 +163,14 @@ _NS_TO_OLD = {
     "grab.result": "grabResult",
     "grab.ticker": "grabTicker",
     "tickets.query": "queryTickets",
+    "tickets.transfer": "queryTransfer",
+    "sales.query_dates": "querySaleDates",
+    "sales.list_reminders": "listSaleReminders",
+    "sales.create_reminder": "createSaleReminder",
+    "sales.delete_reminder": "deleteSaleReminder",
+    "sales.list_stored": "listStoredTasks",
+    "sales.save_stored": "saveStoredTask",
+    "sales.delete_stored": "deleteStoredTask",
     "seats.priority_feedback": "seatPriorityFeedback",
     "stations.search": "searchStation",
     "presets.list": "listPresets",
@@ -167,6 +187,7 @@ _NS_TO_OLD = {
     "passengers.sync_12306": "sync12306Passengers",
     "session.check": "checkSession",
     "session.relogin": "relogin",
+    "session.logout": "logout",
     "session.account": "getAccount",
     "settings.get": "getSettings",
     "settings.save": "saveSettings",
@@ -183,7 +204,8 @@ _NS_METHODS = {ns: METHODS[old] for ns, old in _NS_TO_OLD.items()}
 # startEngine/stopEngine/shutdown 同列：启停引擎要建引擎（首次联网加载
 # 车站表）/ join 引擎线程最长 10s，同步跑同样会冻结全量 RPC（深审 RPC 簇）。
 _SLOW_METHODS = frozenset({
-    "queryTickets", "checkSession", "relogin", "sync12306Passengers",
+    "queryTickets", "queryTransfer", "querySaleDates", "createSaleReminder", "saveStoredTask",
+    "checkSession", "relogin", "logout", "sync12306Passengers",
     "reconcileHistory", "testEmail", "ipLocate", "getAccount",
     "startEngine", "stopEngine", "shutdown",
 })
@@ -305,8 +327,11 @@ def main():
     _SCHED.add_daemon("session_watch", _session_watch_loop)  # 会话看门狗
     _SCHED.add_periodic("reconcile_guard", 300,
                         _reconcile_tick, immediate=False)  # 对账守护（P3）
+    _SCHED.add_periodic("sale_reminder", 30,
+                        sale_reminder_tick, immediate=False)  # 开售邮件提醒
     _SCHED.start()
-    # 启动软件即启动监控引擎（config.json: auto_start_engine=false 可关）。
+    # 启动时只恢复任务的暂停标记，监控引擎保持按需启动；空闲打开软件
+    # 不创建引擎、不进行会话探测。auto_start_engine=false 可跳过恢复扫描。
     # 必须接住异常：get_engine() 里会 load_station_map()（首次要联网）、读 config，
     # 任何一处抛出去就是「后端起不来 → main.js 立刻重启 → 无限崩溃循环」，
     # 而且此刻 ready 还没发，界面只会看到一片空白。

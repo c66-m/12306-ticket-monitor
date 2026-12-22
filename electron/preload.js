@@ -22,6 +22,7 @@ const _NS_TO_OLD = {
   "grab.result": "grabResult",
   "grab.ticker": "grabTicker",
   "tickets.query": "queryTickets",
+  "tickets.transfer": "queryTransfer",
   "seats.priority_feedback": "seatPriorityFeedback",
   "stations.search": "searchStation",
   "presets.list": "listPresets",
@@ -38,6 +39,7 @@ const _NS_TO_OLD = {
   "passengers.sync_12306": "sync12306Passengers",
   "session.check": "checkSession",
   "session.relogin": "relogin",
+  "session.logout": "logout",
   "session.account": "getAccount",
   "settings.get": "getSettings",
   "settings.save": "saveSettings",
@@ -74,6 +76,11 @@ contextBridge.exposeInMainWorld("api", {
   win: (action) => ipcRenderer.send("win", action),
   // 置顶开关：resolve 为切换后的置顶状态
   top: () => ipcRenderer.invoke("win-top"),
+  onWinPin: (cb) => {
+    const handler = (_e, on) => cb(!!on);
+    ipcRenderer.on("win-pin", handler);
+    return () => ipcRenderer.removeListener("win-pin", handler);
+  },
   // 迷你小窗：打开 / 关闭 / 小窗内的窗口动作（min|top|close|main）
   mini: () => ipcRenderer.invoke("mini-open"),
   miniClose: () => ipcRenderer.invoke("mini-close"),
@@ -84,6 +91,22 @@ contextBridge.exposeInMainWorld("api", {
     ipcRenderer.on("mini-pin", handler);
     return () => { ipcRenderer.removeListener("mini-pin", handler); };
   },
+  // 系统深浅色：主进程 nativeTheme 是 OS 口径真源；matchMedia 仅渲染层兜底。
+  sysAppearance: () => ipcRenderer.invoke("sys-appearance"),
+  onSysAppearance: (cb) => {
+    const handler = (_e, info) => cb(info || {});
+    ipcRenderer.on("sys-appearance", handler);
+    return () => ipcRenderer.removeListener("sys-appearance", handler);
+  },
+  sysTheme: () => ipcRenderer.invoke("sys-theme"),
+  // 应用数据目录：只由主进程读取/迁移；渲染层不直接接触文件系统。
+  storageInfo: () => ipcRenderer.invoke("storage-info"),
+  storageChoose: () => ipcRenderer.invoke("storage-choose"),
+  onSysTheme: (cb) => {
+    const handler = (_e, dark) => cb(!!dark);
+    ipcRenderer.on("sys-theme", handler);
+    return () => { ipcRenderer.removeListener("sys-theme", handler); };
+  },
   // 小窗开局参数：主进程用 additionalArguments 把主窗的外观 JSON 传过来
   // （localStorage 在 file:// 下不保证跨页共享，preload 是唯一可靠的传递点）
   appearArgs: (() => {
@@ -91,4 +114,6 @@ contextBridge.exposeInMainWorld("api", {
     const a = process.argv.find((x) => x.startsWith(tag));
     return a ? a.slice(tag.length) : "";
   })(),
+  // 兼容旧调用：主进程收到后只切换到主窗口内嵌设置页，不创建新窗口。
+  settingsOpen: () => ipcRenderer.invoke("settings-open"),
 });

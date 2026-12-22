@@ -1,0 +1,223 @@
+{
+  "tasks": [
+    {
+      "name": "北京南 → 上海虹桥 · G1 二等座",
+      "from": "北京南",
+      "to": "上海虹桥",
+      "trains": ["G1"],
+      "seat_types": ["二等座", "一等座"],
+      "dates": ["2026-12-22"],
+      "status": "monitoring",
+      "status_label": "监控中",
+      "message": "正在轮询余票",
+      "uid": "m1",
+      "auto_order": true
+    },
+    {
+      "name": "郑州东 → 西安北 · G1909 商务座",
+      "from": "郑州东",
+      "to": "西安北",
+      "trains": ["G1909"],
+      "seat_types": ["商务座"],
+      "dates": ["2026-12-22", "2026-12-23"],
+      "status": "success",
+      "status_label": "已抢到",
+      "message": "订单已提交，等待支付",
+      "uid": "m2",
+      "auto_order": true
+    },
+    {
+      "name": "杭州东 → 南京南 · G32 一等座",
+      "from": "杭州东",
+      "to": "南京南",
+      "trains": ["G32"],
+      "seat_types": ["一等座"],
+      "dates": ["2026-12-24"],
+      "status": "ambiguous",
+      "status_label": "待核对",
+      "message": "结果需到 12306 人工核对",
+      "uid": "m3",
+      "auto_order": true
+    },
+    {
+      "name": "成都东 → 重庆北 · D5102 二等座",
+      "from": "成都东",
+      "to": "重庆北",
+      "trains": ["D5102"],
+      "seat_types": ["二等座"],
+      "dates": ["2026-12-25"],
+      "status": "paused",
+      "status_label": "已暂停",
+      "message": "手动暂停",
+      "uid": "m4",
+      "auto_order": false
+    },
+    {
+      "name": "深圳北 → 广州南 · G6204 一等座",
+      "from": "深圳北",
+      "to": "广州南",
+      "trains": ["G6204"],
+      "seat_types": ["一等座"],
+      "dates": ["2026-12-26"],
+      "status": "failed",
+      "status_label": "监控失败",
+      "message": "登录会话失效",
+      "uid": "m5",
+      "auto_order": true
+    }
+  ],
+  "pax": [
+    {
+      "name": "张小明",
+      "id_type_code": "1",
+      "id_no": "1101**********1234",
+      "mobile": "138****0000",
+      "is_default": true,
+      "is_adult": true,
+      "type_name": "成人"
+    },
+    {
+      "name": "李雨桐",
+      "id_type_code": "1",
+      "id_no": "3201**********4821",
+      "mobile": "139****6621",
+      "is_default": false,
+      "is_adult": true,
+      "type_name": "学生"
+    },
+    {
+      "name": "张小满",
+      "id_type_code": "1",
+      "id_no": "1101**********7712",
+      "mobile": "",
+      "is_default": false,
+      "is_adult": false,
+      "type_name": "儿童"
+    }
+  ],
+  "grab": [
+    {
+      "id": "g1",
+      "name": "周末回家 · G1 二等座",
+      "from": "北京南",
+      "to": "上海虹桥",
+      "trains": ["G1"],
+      "seat_types": ["二等座"],
+      "running": true,
+      "status": "running",
+      "countdown": "距离开售 02:14:36",
+      "armed": true,
+      "auto_fired": false,
+      "result_msg": "",
+      "result_ok": false,
+      "transfer": false
+    },
+    {
+      "id": "g2",
+      "name": "杭州周末 · G32 一等座",
+      "from": "杭州东",
+      "to": "南京南",
+      "trains": ["G32", "G36"],
+      "seat_types": ["一等座", "商务座"],
+      "running": false,
+      "status": "ok",
+      "countdown": "已完成",
+      "armed": true,
+      "auto_fired": true,
+      "result_msg": "已抢到 G32，订单已提交",
+      "result_ok": true,
+      "result_at": "08:00:02",
+      "transfer": false
+    },
+    {
+      "id": "g3",
+      "name": "成渝往返 · D5102 二等座",
+      "from": "成都东",
+      "to": "重庆北",
+      "trains": ["D5102"],
+      "seat_types": ["二等座"],
+      "running": false,
+      "status": "ambiguous",
+      "countdown": "等待核对",
+      "armed": true,
+      "auto_fired": true,
+      "result_msg": "提交结果不明确，请前往 12306 核对",
+      "result_ok": false,
+      "result_at": "08:00:04",
+      "transfer": false
+    }
+  ],
+  "history": [
+    {
+      "task": "周末回家",
+      "train": "G1",
+      "from": "北京南",
+      "to": "上海虹桥",
+      "date": "2026-12-22",
+      "time": "08:00:02",
+      "result": "confirmed_paid",
+      "message": "已支付，订单状态正常",
+      "screenshot": ""
+    }
+  ],
+  "problems": [
+    {
+      "level": "ERROR",
+      "source": "browser_order",
+      "message": "浏览器会话不可用：登录状态已失效",
+      "trace": "Traceback (most recent call last):\n  File \"browser_order.py\", line 210, in submit\nRuntimeError: 登录会话已失效",
+      "ts": "2026-12-21 08:01:12"
+    }
+  ],
+  "settings": {
+    "task_defaults": {
+      "auto_order": true,
+      "stop_after_order": true,
+      "notify": true,
+      "start_now": true
+    },
+    "poll_interval_seconds": 3,
+    "order_mode": "browser",
+    "notify_enabled": true,
+    "stamp": "s1",
+    "email": {
+      "enabled": true,
+      "smtp_host": "smtp.qq.com",
+      "smtp_port": 465,
+      "username": "demo@qq.com",
+      "password": "******",
+      "to": ["notify@example.com"]
+    }
+  },
+  "trainRes": {
+    "from": {"name": "北京南", "code": "VNP"},
+    "to": {"name": "上海虹桥", "code": "AOH"},
+    "date": "2026-12-22",
+    "trains": [
+      {
+        "trainCode": "G1",
+        "startTime": "07:00",
+        "arriveTime": "11:28",
+        "duration": "4小时28分",
+        "toName": "上海虹桥",
+        "seats": [
+          {"name": "商务座", "state": "sold", "count": ""},
+          {"name": "一等座", "state": "ok", "count": 12},
+          {"name": "二等座", "state": "ok", "count": "有"}
+        ]
+      },
+      {
+        "trainCode": "G3",
+        "startTime": "08:00",
+        "arriveTime": "12:32",
+        "duration": "4小时32分",
+        "toName": "上海虹桥",
+        "seats": [
+          {"name": "商务座", "state": "ok", "count": 3},
+          {"name": "一等座", "state": "ok", "count": 8},
+          {"name": "二等座", "state": "wait", "count": "候补"}
+        ]
+      }
+    ]
+  }
+}

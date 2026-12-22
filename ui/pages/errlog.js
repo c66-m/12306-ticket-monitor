@@ -3,15 +3,18 @@ import { S, call, renderPage, registerPage } from "../store.js";
 import { $, esc } from "../components/dom.js";
 import { toast } from "../components/toast.js";
 import { confirmBox } from "../components/modal.js";
+import { icon } from "../components/icons.js";
+import { pageHeader, emptyState } from "../components/ui.js";
 
 
 // ================= 问题日志页 =================
 // 数据源：后端 data/problem_log.jsonl（logutil.ProblemLogHandler 写入的
-// WARNING/ERROR 台账），不是底部「全局日志」那份内存缓冲——那份重启即丢。
+// 问题台账），不是底部「全局日志」那份内存缓冲——那份重启即丢。
+// INFO=提示：正常待命/等待重新登录等非故障状态，不参与侧栏红点计数。
 export const PROBLEM_LEVELS = {
   ERROR: ["错误", "fail"],
   WARNING: ["警告", "pause"],
-  INFO: ["信息", "run"],
+  INFO: ["提示", "run"],
 };
 
 export function problemRowHtml(r, i) {
@@ -19,13 +22,14 @@ export function problemRowHtml(r, i) {
   const msg = String(r.message || "").trim();
   const first = msg.split("\n")[0];
   const short = first.length > 120 ? first.slice(0, 120) + "…" : first;
-  return '<div class="s pl-item" data-i="' + i + '" title="点击展开堆栈 / 详情">' +
+  return '<div class="problem-entry"><button class="s pl-item" type="button" data-i="' + i +
+    '" aria-expanded="false" aria-controls="problem-trace-' + i + '" title="展开或收起堆栈 / 详情">' +
     '<span class="k"><b>' + esc(short) + "</b>" +
-    (r.source ? ' <span class="muted" style="font-size:11px;opacity:.72">' + esc(r.source) + "</span>" : "") +
+    (r.source ? ' <span class="problem-source">' + esc(r.source) + "</span>" : "") +
     "</span>" +
     '<span class="v">' + esc(r.ts || "") + "</span>" +
-    '<span class="chip status ' + lv[1] + '">' + esc(lv[0]) + "</span></div>" +
-    '<div class="problem-trace hidden" data-t="' + i + '">' + esc(r.trace || msg) + "</div>";
+    '<span class="chip status ' + lv[1] + '">' + esc(lv[0]) + "</span></button>" +
+    '<div class="problem-trace hidden" id="problem-trace-' + i + '" data-t="' + i + '">' + esc(r.trace || msg) + "</div></div>";
 }
 
 export function renderProblemLog(root) {
@@ -39,15 +43,15 @@ export function renderProblemLog(root) {
       '" data-fl="' + k + '">' + esc(label) + " " + n + "</button>";
   };
   root.innerHTML =
-    '<div class="card glass glass-surface" style="flex:1"><div class="sec-head"><h3>问题日志</h3>' +
-    '<span style="display:flex;gap:8px;align-items:center">' +
-    chip("all", "全部") + chip("ERROR", "错误") + chip("WARNING", "警告") +
-    '<button class="btn btn-mini btn-ghost" id="plRefresh">刷新</button>' +
-    '<button class="btn btn-mini btn-ghost" id="plClear">清空</button></span></div>' +
+    pageHeader("问题日志", "持久化的问题台账与完整错误堆栈",
+      '<button class="btn btn-mini btn-ghost" id="plRefresh">' + icon("refresh") + "<span>刷新</span></button>" +
+      '<button class="btn btn-mini btn-ghost danger-ghost" id="plClear">' + icon("trash") + "<span>清空</span></button>") +
+    '<div class="card problem-card"><div class="sec-head"><h3>事件记录</h3>' +
+    '<span style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">' +
+    chip("all", "全部") + chip("ERROR", "错误") + chip("WARNING", "警告") + chip("INFO", "提示") + "</span></div>" +
     '<div class="set" style="overflow-y:auto">' +
     (rows.length ? rows.map(problemRowHtml).join("")
-      : '<div class="empty-hint"><div class="big">🧾</div><p>暂无问题记录</p>' +
-        '<p class="muted">引擎告警与接口异常会自动记到这里，重启不丢</p></div>') +
+      : emptyState("shield", "暂无问题记录", "引擎告警与接口异常会自动记到这里，重启不丢；等待登录等正常状态记为「提示」")) +
     "</div></div>";
 
   root.querySelectorAll("[data-fl]").forEach((b) => {
@@ -56,7 +60,9 @@ export function renderProblemLog(root) {
   root.querySelectorAll(".pl-item").forEach((el) => {
     el.onclick = () => {
       const t = root.querySelector('[data-t="' + el.dataset.i + '"]');
-      if (t) t.classList.toggle("hidden");
+      if (!t) return;
+      const open = t.classList.toggle("hidden") === false;
+      el.setAttribute("aria-expanded", String(open));
     };
   });
   const rb = root.querySelector("#plRefresh");

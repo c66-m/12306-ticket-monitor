@@ -2,7 +2,7 @@
 """项目一键自检：语法编译 / 遗留引用 / 数据完整性 / 车站库一致性 / 全量测试。
 
 用法：
-    python tools/check.py          # 全量（含 800 测试，约 40 秒）
+    python tools/check.py          # 全量（主测试集及 unit/contract/integration）
     python tools/check.py --quick  # 跳过测试（静态与数据检查，约 1 秒）
 
 退出码：0 全部通过；1 有失败项。
@@ -38,7 +38,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 # 编译/扫描时跳过的目录（产物、依赖、备份）
-SKIP_DIRS = ("__pycache__", "node_modules", "data", "data_migration_backup",
+SKIP_DIRS = ("__pycache__", "node_modules", "target", "data", "data_migration_backup",
              ".browser_profile", "logs", "runs", "legacy")
 
 # data/ 下的文件按「缺失的语义」分三级——一刀切会把首次运行判成故障。
@@ -96,7 +96,7 @@ def check_compile() -> list[str]:
     """全部 .py 必须能编译（含 legacy/，它虽然停用但仍需语法正确）。"""
     ok = compileall.compile_dir(
         ROOT, quiet=1, force=False,
-        rx=re.compile(r"[\\/](__pycache__|node_modules|data_migration_backup|data|"
+        rx=re.compile(r"[\\/](__pycache__|node_modules|target|data_migration_backup|data|"
                       r"\.browser_profile|logs|runs)[\\/]"))
     return [] if ok else ["存在语法错误（详见上方编译输出）"]
 

@@ -35,25 +35,43 @@ def current_session():
         return order_mod.session_from_browser_state()
     return order_mod.load_session()
 
-_SESSION_CACHE = {"at": 0.0, "res": None}
+_SESSION_CACHE = {"at": 0.0, "res": None, "generation": -1}
 _SESSION_TTL = 20.0   # checkSession 与 getAccount 每轮总是一起调用，缓存一份免得验两遍
+_SESSION_STATE_LOCK = threading.Lock()
+_SESSION_GENERATION = 0
+_SESSION_SEQUENCE = 0
+_SESSION_INFLIGHT = {"generation": -1, "event": None}
 
 def reset_session_cache():
-    _SESSION_CACHE["at"] = 0.0
-    _SESSION_CACHE["res"] = None
+    """清空缓存并作废在途结果。
+
+    登录成功、退出登录和读取新会话都可能改变真实登录态。旧探测若稍后才
+    返回，不能把旧结论重新写进 20 秒缓存；generation 与 sequence 同时校验。
+    """
+    global _SESSION_GENERATION, _SESSION_SEQUENCE
+    with _SESSION_STATE_LOCK:
+        _SESSION_GENERATION += 1
+        _SESSION_SEQUENCE += 1
+        _SESSION_CACHE.update(at=0.0, res=None, generation=-1)
+        event = _SESSION_INFLIGHT["event"]
+        _SESSION_INFLIGHT.update(generation=-1, event=None)
+    if event is not None:
+        event.set()
 
 def _probe_browser_session(verify_timeout=None, verify_retries=None,
                            skip_recheck=False):
     """浏览器模式的会话探测。
 
     快路用 .browser_state.json 的 cookie 直接打校验接口（约 0.6 秒，不碰浏览器）；
-    只有它**明确报失效**时才开一次真实浏览器复核 —— 12306 对没有浏览器指纹的请求
-    会回风控页，拿快路的下线结论直接报「未登录」就是本 bug 的镜像。真实浏览器校验
-    要抢 profile 锁（引擎正在登录/下单时抢不到），所以只留给确认环节，抢不到就返回
+    只有快路给出的失效信号还不够硬时才开真实浏览器复核：例如接口返回
+    status=false 可能是无浏览器指纹造成的误判。若服务端已经明确跳到
+    /otn/passport 登录门户，这就是「登录态已失效」的直接证据，不再冷启一次
+    Edge 重复确认，避免启动后的失效弹窗被无头浏览器启动空等数秒。
+    真实浏览器校验要抢 profile 锁（引擎正在登录/下单时抢不到），抢不到就返回
     unknown：这不是掉线的证据。
 
     verify_timeout/verify_retries：透传给 verify_session，None 即默认口径；
-    skip_recheck：登录路径专用 —— 快路已明确判失效时跳过无头复核，调用方
+    skip_recheck：调用方已经知道下一步要打开登录窗时，判失效跳过无头复核，
     马上要开可见登录窗，冷启一次无头浏览器纯属重复劳动（慢两道冷启）；
     展示/看门狗路径不传，复核保留（它防的是误报「未登录」）。
     """
@@ -86,7 +104,10 @@ def _probe_browser_session(verify_timeout=None, verify_retries=None,
     if not permanent:
         return {"ok": False, "unknown": True, "permanent": False,
                 "message": str(msg or ""), "name": ""}
-    if skip_recheck:
+    # 明确的 passport 跳转是服务端结论，不是无指纹 HTTP 请求猜出来的
+    # status=false。它和 skip_recheck 都不必再冷启一次浏览器。
+    explicit_portal = str(msg or "").startswith("已跳转登录门户")
+    if skip_recheck or explicit_portal:
         return {"ok": False, "unknown": False, "permanent": True,
                 "message": str(msg or ""), "name": ""}
     if browser_order.busy():
@@ -112,39 +133,80 @@ def _probe_browser_session(verify_timeout=None, verify_retries=None,
             "message": detail, "name": ""}
 
 def probe_session(force=False, verify_timeout=None, verify_retries=None,
-                  skip_recheck=False):
+                  skip_recheck=False, independent=False):
     """当前登录态 {ok, unknown, permanent, message, name}。
 
     unknown=True 表示这一轮没验成（浏览器忙 / 风控 / 网络），前端据此保留上一次
     结论，而不是把有效会话显示成「未登录」。force=True 走真实浏览器校验。
-    verify_timeout/verify_retries/skip_recheck 只供登录预检（rpc_relogin）
-    提速用：限时单次校验、判失效跳过无头复核；看门狗/展示路径不传，保持
-    默认口径（15 秒 × 3 次 + 真浏览器复核）。
+    verify_timeout/verify_retries/skip_recheck 主要供登录预检（rpc_relogin）
+    提速用：限时单次校验、判失效跳过无头复核。看门狗/展示路径保持默认网络
+    口径；若服务端明确跳到登录门户则直接采用该结论，只对可能误判的
+    status=false 等信号再做真实浏览器复核。
     """
-    now = time.time()
-    if (not force and _SESSION_CACHE["res"] is not None
-            and now - _SESSION_CACHE["at"] < _SESSION_TTL):
-        return _SESSION_CACHE["res"]
-    if (load_config().get("order_mode") or "browser") != "browser":
-        try:
-            ok, msg, permanent = order_mod.verify_session(
-                order_mod.load_session(),
-                timeout=15 if verify_timeout is None else verify_timeout,
-                retries=3 if verify_retries is None else verify_retries)
-        except Exception as e:
-            res = {"ok": False, "unknown": False, "permanent": True,
-                   "message": str(e), "name": ""}
+    global _SESSION_SEQUENCE
+    # 后台看门狗、账号卡和顶栏通常同时要登录态，共用一个在途结果，避免
+    # 各开一次无头浏览器。用户明确点“重新登录”时 independent=True，
+    # 它不必等慢后台探测结束，并能把更晚发起的登录预检设为最新结果。
+    while True:
+        with _SESSION_STATE_LOCK:
+            generation = _SESSION_GENERATION
+            now = time.time()
+            cached = _SESSION_CACHE["res"]
+            if (not force and cached is not None
+                    and _SESSION_CACHE["generation"] == generation
+                    and now - _SESSION_CACHE["at"] < _SESSION_TTL):
+                return cached
+            inflight = _SESSION_INFLIGHT["event"]
+            wait_for = (
+                inflight
+                if not independent and _SESSION_INFLIGHT["generation"] == generation
+                else None
+            )
+            if wait_for is None:
+                event = threading.Event()
+                _SESSION_SEQUENCE += 1
+                sequence = _SESSION_SEQUENCE
+                _SESSION_INFLIGHT.update(generation=generation, event=event)
+                break
+        wait_for.wait()
+
+    try:
+        if (load_config().get("order_mode") or "browser") != "browser":
+            try:
+                ok, msg, permanent = order_mod.verify_session(
+                    order_mod.load_session(),
+                    timeout=15 if verify_timeout is None else verify_timeout,
+                    retries=3 if verify_retries is None else verify_retries)
+            except Exception as e:
+                res = {"ok": False, "unknown": False, "permanent": True,
+                       "message": str(e), "name": ""}
+            else:
+                res = {"ok": bool(ok), "unknown": not ok and not permanent,
+                       "permanent": bool(permanent), "message": str(msg or ""),
+                       "name": str(msg or "") if ok else ""}
         else:
-            res = {"ok": bool(ok), "unknown": not ok and not permanent,
-                   "permanent": bool(permanent), "message": str(msg or ""),
-                   "name": str(msg or "") if ok else ""}
-    else:
-        res = _probe_browser_session(verify_timeout=verify_timeout,
-                                     verify_retries=verify_retries,
-                                     skip_recheck=skip_recheck)
+            res = _probe_browser_session(verify_timeout=verify_timeout,
+                                         verify_retries=verify_retries,
+                                         skip_recheck=skip_recheck)
+    except Exception:
+        with _SESSION_STATE_LOCK:
+            if _SESSION_INFLIGHT["event"] is event:
+                _SESSION_INFLIGHT.update(generation=-1, event=None)
+        event.set()
+        raise
+
     # 两种模式共用缓存：http 的 3×15s 校验不能被前端与看门狗每 60s 各打一遍
-    _SESSION_CACHE["at"] = time.time()
-    _SESSION_CACHE["res"] = res
+    try:
+        with _SESSION_STATE_LOCK:
+            if (_SESSION_GENERATION == generation
+                    and _SESSION_SEQUENCE == sequence):
+                _SESSION_CACHE.update(
+                    at=time.time(), res=res, generation=generation)
+    finally:
+        with _SESSION_STATE_LOCK:
+            if _SESSION_INFLIGHT["event"] is event:
+                _SESSION_INFLIGHT.update(generation=-1, event=None)
+        event.set()
     return res
 
 _SESSION_WATCH = {"expired_pushed": False}
@@ -220,7 +282,7 @@ def rpc_relogin(p):
                 # 无头复核直接开窗；验不成（unknown/异常）同样继续开窗，由
                 # login() 自己判定登录结果。
                 res = probe_session(force=True, verify_timeout=5, verify_retries=1,
-                                    skip_recheck=True)
+                                    skip_recheck=True, independent=True)
             except Exception as e:
                 _warn("重新登录预检", e)
                 res = {}
@@ -266,6 +328,31 @@ def rpc_relogin(p):
     finally:
         if not started:
             _LOGIN_GUARD.release()
+
+def rpc_logout(_p):
+    """退出登录：清空浏览器 profile 的 cookie 并删除会话存档。
+
+    引擎正在跑就先停——退登后任务注定全部失败，留着只会刷一屏
+    「登录会话已失效」。停引擎是幂等的，没在跑就直接跳过。
+    """
+    stopped = False
+    try:
+        if engine_running():
+            get_engine().stop()
+            stopped = True
+    except Exception as e:
+        _warn("退出登录前停止引擎", e)
+    try:
+        ok, msg = browser_order.logout()
+    except Exception as e:
+        return {"ok": False, "message": "退出登录失败：%s" % str(e)[:120],
+                "engine_stopped": stopped}
+    reset_session_cache()
+    if ok:
+        push("session", {"ok": False})
+        push("log", {"line": "[会话] 已退出登录", "tag": "info"})
+    return {"ok": bool(ok), "message": str(msg or ""), "engine_stopped": stopped}
+
 
 def rpc_get_account(_p):
     """账号显示名（脱敏）。

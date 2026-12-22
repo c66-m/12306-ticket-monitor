@@ -70,6 +70,15 @@ def rpc_get_settings(_p):
         "stamp": _config_stamp(),
     }
 
+
+def normalize_poll_interval_seconds(value):
+    """设置页的固定范围：1–60 秒，后端也拒绝越界调用。"""
+    seconds = int(value)
+    if not 1 <= seconds <= 60:
+        raise ValueError("轮询间隔必须在 1–60 秒之间")
+    return seconds
+
+
 def rpc_save_settings(p):
     """p = {email?, order_mode?, poll_interval_seconds?, task_defaults?, expect_stamp?}。
 
@@ -105,7 +114,8 @@ def rpc_save_settings(p):
                                      % p["order_mode"])
                 cfg["order_mode"] = p["order_mode"]
             if p.get("poll_interval_seconds") is not None:
-                cfg["poll_interval_seconds"] = int(p["poll_interval_seconds"])
+                cfg["poll_interval_seconds"] = normalize_poll_interval_seconds(
+                    p["poll_interval_seconds"])
             if p.get("task_defaults") is not None:
                 # 合并而非整块替换：只认已知键（其余丢弃），漏传的键保持原值。
                 # 整块替换会让「前端只传一个键」把另外三个悄悄重置回默认。

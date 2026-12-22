@@ -2,15 +2,19 @@
 import { S, call, renderPage, hitSearch, registerPage } from "../store.js";
 import { $, esc } from "../components/dom.js";
 import { toast } from "../components/toast.js";
+import { icon } from "../components/icons.js";
+import { pageHeader, emptyState } from "../components/ui.js";
 
 
 // ================= 历史页 =================
 export function renderHistory(root) {
   const recs = S.history.filter((r) => hitSearch(r.task || "", r.train || "", r.date || "", r.from || "", r.to || "", r.result || "", r.message || ""));
   root.innerHTML =
-    '<div class="card glass glass-surface" style="flex:1"><div class="sec-head"><h3>购票历史</h3><span style="display:flex;gap:8px;align-items:center">' +
+    pageHeader("购票记录", "抢票结果、订单核对与本机留证",
+      '<button class="btn btn-mini btn-ghost" id="hReconcile" title="拿当前登录会话查 12306 官方订单（只读）">' + icon("refresh") + "<span>核对订单</span></button>") +
+    '<div class="card history-card"><div class="sec-head"><h3>全部记录</h3><span style="display:flex;gap:8px;align-items:center">' +
     '<span class="more">最近 ' + S.history.length + ' 条</span>' +
-    '<button class="btn btn-mini btn-ghost" id="hReconcile" title="拿当前登录会话查 12306 官方订单（只读：不下单、不支付、不取消）">核对订单</button></span></div>' +
+    "</span></div>" +
     '<div class="set" style="overflow-y:auto">' + (recs.map((r) => {
       const cls = r.result === "success" ? "succ"
         : r.result === "confirmed_unpaid" || r.result === "confirmed_paid" ? "succ"
@@ -20,12 +24,12 @@ export function renderHistory(root) {
         : r.result === "browser_dead" || r.result === "error" ? "fail"
         : "canc";
       return '<div class="s"><span class="k"><b>' + esc(r.train || "—") + "</b> " + esc([r.from, r.to].filter(Boolean).join(" → ") || "") +
-        (r.date ? ' <span class="muted" style="font-size:11px;opacity:.72">' + esc(r.date) + "</span>" : "") + "</span>" +
+        (r.date ? ' <span class="history-meta">' + esc(r.date) + "</span>" : "") + "</span>" +
         '<span class="v">' + esc(r.time || "") + "</span>" +
         '<span class="chip status ' + cls + '">' + esc(HISTORY_LABELS[r.result] || r.result) + "</span></div>" +
-        (r.message ? '<div class="muted" style="margin:-4px 0 6px 2px;font-size:11px">' + esc(r.message) + "</div>" : "") +
-        (r.screenshot ? '<div style="margin:-2px 0 8px 2px"><span class="chip" data-shot="' + esc(r.screenshot) + '" style="cursor:pointer">🖼 截图</span></div>' : "");
-    }).join("") || '<div class="muted" style="padding:20px;text-align:center">暂无记录</div>') + "</div></div>";
+        (r.message ? '<div class="history-message">' + esc(r.message) + "</div>" : "") +
+        (r.screenshot ? '<div style="margin:-2px 0 8px 2px"><button type="button" class="chip shot-chip" data-shot="' + esc(r.screenshot) + '">' + icon("document") + "<span>查看截图</span></button></div>" : "");
+    }).join("") || emptyState("history", "暂无记录", "抢到票或命中余票后，这里会留下记录")) + "</div></div>";
 
   // 本地截图路径 → file:// URL：按路径段逐段编码（整串 encodeURI 会
   // 漏掉 # ? %，含这些字符的路径打不开）；盘符冒号与 UNC 服务器名
@@ -40,7 +44,7 @@ export function renderHistory(root) {
     return "file:///" + (head ? head + "/" : "") + parts.map(encodeURIComponent).join("/");
   }
 
-  // 截图留证：点「🖼 截图」懒加载 <img>（file:// 直读，无需新增 RPC）
+  // 截图留证：点「查看截图」懒加载 <img>（file:// 直读，无需新增 RPC）
   root.querySelectorAll("[data-shot]").forEach((chip) => {
     chip.onclick = () => {
       let img = chip.parentElement.querySelector("img");

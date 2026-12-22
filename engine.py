@@ -316,7 +316,7 @@ def _tasks_fingerprint(tasks):
 class MonitorEngine(object):
     def __init__(self, config_path=None, setup_logging=True):
         """setup_logging=False 时由调用方（如 GUI）自行接管日志处理器。"""
-        self.config_path = config_path or os.path.join(HERE, "config.json")
+        self.config_path = config_path or appcommon.config_path(HERE)
         try:
             with open(self.config_path, encoding="utf-8-sig") as f:
                 self.config = json.load(f)
@@ -360,6 +360,7 @@ class MonitorEngine(object):
 
         self.state_path = appcommon.state_path_of(self.config, HERE)
         self.history_path = appcommon.history_path_of(self.config, HERE)
+        self.log_dir = appcommon.logs_dir(HERE, self.config)
         # 订单库路径做成实例属性：测试用 object.__new__ 构造引擎时会注入临时
         # 目录，避免「官方回读未支付」分支把假订单写进真实 data/orders.json。
         self.orders_path = appcommon.data_path("orders.json")
@@ -416,7 +417,8 @@ class MonitorEngine(object):
     # ----------------------------- 日志 -----------------------------
 
     def _setup_logging(self):
-        log_dir = os.path.join(HERE, self.config.get("log_dir", "logs"))
+        log_dir = getattr(self, "log_dir", None) or appcommon.logs_dir(
+            HERE, getattr(self, "config", None))
         os.makedirs(log_dir, exist_ok=True)
         # 按天滚动：长跑跨天后日志自动切到新日期的文件
         fh = logutil.DayFileHandler(log_dir, "monitor")
@@ -1845,8 +1847,9 @@ class MonitorEngine(object):
                     self.set_task_status(t, "monitoring", "会话已恢复，自动重新监控")
         elif permanent:
             if not auto_tasks:
-                # 没有活动任务就不标任务；界面弹窗（api 会话看门狗）负责提醒
-                LOG.error("[错误] 登录会话已失效：%s（当前无活动任务，等待重新登录）", who)
+                # 没有活动任务就不标任务；界面弹窗（api 会话看门狗）负责提醒。
+                # 正常待命不是故障，写「提示」而不是红色错误。
+                LOG.info("[提示] 登录会话已失效：%s（当前无活动任务，等待重新登录）", who)
             else:
                 LOG.error("[错误] 登录会话已失效：%s", who)
                 LOG.error("[错误] 以下任务的抢票已停止：%s",
@@ -1858,6 +1861,24 @@ class MonitorEngine(object):
             # 临时故障：不标记失败，5 分钟后再校验，监控继续
             self._last_session_check = now - 900
             LOG.warning("[会话] 登录校验临时失败（非登录失效）：%s；监控继续，5 分钟后自动重试" % who)
+
+    def _submit_session_check_if_needed(self, executor, state):
+        """把到期的会话体检投递到独立线程，不让调度主循环等浏览器。
+
+        会话体检每 20 分钟一次，但浏览器模式下 ``check_session`` 需要真实
+        打开页面，网络慢时能阻塞数秒。主循环同时承担任务到期调度，不能在这
+        段时间漏掉整点放票或其它任务的轮询。这里只负责去重/投递，实际检查
+        仍复用 ``check_session_if_needed`` 的冷却、临时故障和永久失效语义。
+        """
+        future = state.get("future")
+        if future is not None and not future.done():
+            return future
+        now = time.time()
+        if now - getattr(self, "_last_session_check", 0) < 1200:
+            return future
+        future = executor.submit(self.check_session_if_needed)
+        state["future"] = future
+        return future
 
     # ----------------------------- 主循环 -----------------------------
 
@@ -1872,7 +1893,8 @@ class MonitorEngine(object):
             return
         self.state["snap_cleanup_last"] = today
         self._save_state()
-        d = os.path.join(HERE, "logs")
+        d = getattr(self, "log_dir", None) or appcommon.logs_dir(
+            HERE, getattr(self, "config", None))
         try:
             names = os.listdir(d)
         except Exception:
@@ -1911,7 +1933,7 @@ class MonitorEngine(object):
             pass
         self.state["profile_cleanup_last"] = today
         self._save_state()
-        prof = os.path.join(HERE, ".browser_profile")
+        prof = browser_order.PROFILE_DIR
         targets = [os.path.join(prof, "BrowserMetrics"),
                    os.path.join(prof, "Crashpad", "reports"),
                    os.path.join(prof, "Crashpad", "completed"),
@@ -1977,12 +1999,11 @@ class MonitorEngine(object):
                      "启用（优先级 %s，间隔约 %.0fs）" % (t.get("priority", 5), self.task_interval(t))
                      if t in active_tasks else "")
         if not active_tasks:
-            LOG.warning("没有处于「监控中/等待重试」状态的任务，引擎将空转（请在界面选择要启动的任务）")
+            # 启动即暂停是产品设定；没有活动任务属于正常待命，不是故障。
+            LOG.info("[提示] 没有处于「监控中/等待重试」状态的任务：引擎待命（请在界面选择要启动的任务）")
         LOG.info("基准间隔 %ss / 最小间隔 %ss / 日志目录 %s",
                  self.base_interval, self.min_interval, self.config.get("log_dir", "logs"))
         LOG.info("按 Ctrl+C 停止监控")
-        self.check_session_if_needed()
-
         next_due = {}
         for i, t in enumerate(self.tasks):
             if self.task_status(t) in ACTIVE_STATUSES:
@@ -2000,6 +2021,11 @@ class MonitorEngine(object):
         executor = ThreadPoolExecutor(
             max_workers=max(1, min(MAX_TASK_WORKERS, len(self.tasks))),
             thread_name_prefix="task-runner")
+        # 会话体检单线程排队，避免重复开浏览器，也绝不阻塞调度主循环。
+        session_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="session-check")
+        session_check_state = {}
+        self._submit_session_check_if_needed(session_executor, session_check_state)
         inflight = {}   # 任务名 -> (Future, task)
         inflight_lock = threading.Lock()
 
@@ -2064,7 +2090,8 @@ class MonitorEngine(object):
                     next_due = {t["name"]: time.time()
                                 for t in self.tasks
                                 if self.task_status(t) in ACTIVE_STATUSES}
-                self.check_session_if_needed()
+                self._submit_session_check_if_needed(
+                    session_executor, session_check_state)
                 now = time.time()
                 # 运行中新增/恢复的任务自动纳入调度
                 for t in self.tasks:
@@ -2111,6 +2138,7 @@ class MonitorEngine(object):
             # shutdown(wait=False) 立即返回（不等长下单），浏览器下单有独立
             # 文件锁，进程退出后锁自动释放，不会残留跨进程死锁。
             executor.shutdown(wait=False)
+            session_executor.shutdown(wait=False)
         LOG.info("监控已停止。状态已保存到 %s", self.state_path)
 
 

@@ -376,17 +376,20 @@ class TestHoldPayPageWaiters(unittest.TestCase):
         # 登记表是模块级全局：本组测试不得把等待者泄漏给其它测试
         self.assertEqual(bo._lock_waiter_count(), 0)
 
-    def test_hold_ends_early_when_lock_waiter_registered(self):
+    def test_hold_keeps_locked_page_while_lock_waiter_registered(self):
+        # 2026-10-30 用户反馈：多任务排队时付款页不能一闪即关。
+        # 等待者由 exclusive() 自己排队，当前锁定页仍应留满时长。
         page = _HoldablePage()
         token = bo._register_lock_waiter("test-waiter")
         try:
             t0 = time.time()
             with mock.patch.object(bo, "_log"):
-                bo._hold_pay_page(page, 60)
+                bo._hold_pay_page(page, 1)
             elapsed = time.time() - t0
         finally:
             bo._unregister_lock_waiter(token)
-        self.assertLess(elapsed, 5, "有等待者时留窗应在约 1–2 秒内结束")
+        self.assertGreaterEqual(elapsed, 0.9,
+                                "有等待者时也应让用户看到锁定页直到留窗结束")
 
     def test_hold_runs_full_duration_without_waiter(self):
         page = _HoldablePage()

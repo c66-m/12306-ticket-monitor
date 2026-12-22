@@ -6,10 +6,12 @@ import { bridge, S, call, goto, renderPage } from "./store.js";
 import { $ } from "./components/dom.js";
 import { toast } from "./components/toast.js";
 import { pushLog, pushLogBatch } from "./components/log.js";
-import { loadAppearance } from "./components/appearance.js";
-import { _SESSION_DEAD_RE, showSessionExpiredDialog, refreshSession } from "./components/session.js";
+import { loadAppearance, applyAppearance } from "./components/appearance.js";
+import { _SESSION_DEAD_RE, showSessionExpiredDialog, showAccountDialog, refreshSession } from "./components/session.js";
+import { initTooltips, initMotionFeedback } from "./components/motion.js";
+import { hydrateIcons } from "./components/icons.js";
 import { bindSearch, toggleEngine, refreshMonitor } from "./pages/monitor.js";
-import { refreshGrab, refreshPresets } from "./pages/grab.js";
+import { refreshGrab } from "./pages/grab.js";
 import { refreshPax } from "./pages/pax.js";
 import { refreshSettings } from "./pages/settings.js";
 import { refreshHistory } from "./pages/history.js";
@@ -52,12 +54,21 @@ bridge.onPush((msg) => {
   }
 });
 
+function openSettingsEntry() {
+  goto("settings");
+}
+window.openSettingsPage = openSettingsEntry;
+
 // Ctrl/⌘+F 聚焦搜索框：全局只挂一次（搜索框会被监控页重渲染替换）
 document.addEventListener("keydown", (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
     const cur = $("#globalSearch");
     if (!cur) return;
     e.preventDefault(); cur.focus(); cur.select();
+  }
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key === ",") {
+    e.preventDefault();
+    openSettingsEntry();
   }
 });
 
@@ -86,39 +97,73 @@ export async function doLogin() {
 }
 
 export function bindGlobal() {
+  initMotionFeedback(document);
+  initTooltips();   // v4: 全局 Tooltip（延迟出现 / 淡入）
   // 窗口控制
   document.querySelectorAll("[data-win]").forEach((el) => el.onclick = () => bridge.win(el.dataset.win));
   // 窗口置顶（B7）：状态以主进程为准
   const pin = $("#btnPin");
-  if (pin) pin.onclick = async () => {
-    const on = await bridge.top();
-    pin.classList.toggle("on", !!on);
-    toast(on ? "窗口已置顶" : "已取消置顶");
-  };
+  if (pin) {
+    const syncPin = (on) => {
+      pin.classList.toggle("on", !!on);
+      pin.setAttribute("aria-pressed", String(!!on));
+    };
+    pin.onclick = async () => {
+      const on = await bridge.top();
+      syncPin(on);
+      toast(on ? "窗口已置顶" : "已取消置顶");
+    };
+    if (bridge.onWinPin) bridge.onWinPin(syncPin);
+  }
   // 小窗模式（B7 第二步）：主窗隐藏，小窗只放抢票结果与日志
   const mb = $("#btnMini");
   if (mb) mb.onclick = () => bridge.mini();
   // 页签
-  document.querySelectorAll(".nav-item").forEach((n) => n.onclick = () => goto(n.dataset.page));
-  const bs = $("#btnSettings");
-  if (bs) bs.onclick = () => goto("settings");
+  document.querySelectorAll(".side-nav .nav-item").forEach((n) => {
+    n.onclick = () => goto(n.dataset.page);
+    // 键盘可达：div 导航项加 tabindex/role，Enter/Space 触发
+    n.tabIndex = 0; n.setAttribute("role", "button");
+    n.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); goto(n.dataset.page); } });
+  });
+  const settingsBtn = $("#btnSettings");
+  if (settingsBtn) settingsBtn.onclick = openSettingsEntry;
   const chip = $("#sessionChip");
-  // 以界面实际显示的状态为准：探测没验成（unknown）时显示仍是上一次结论，
-  // 点进乘车人才不会「已登录却拉起登录框」
-  if (chip) chip.onclick = () => { if (chip.classList.contains("on")) goto("pax"); else doLogin(); };
+  // 头像 = 账号入口：一律弹账号小窗（登录/退出），不再跳乘车人页。
+  // 乘车人是业务页，从侧栏进；点头像的人要的是「我是谁、怎么退」。
+  if (chip) chip.onclick = () => showAccountDialog();
   const cl = $("#btnClearLog");
-  if (cl) cl.onclick = () => { $("#logs").innerHTML = ""; };
+  if (cl) cl.onclick = () => { $("#logs").innerHTML = ""; toast("活动日志已清空"); };
+  const logbar = $(".logbar");
+  const logToggle = $("#btnToggleLog");
+  if (logbar && logToggle) {
+    const syncLogbar = () => {
+      const open = !logbar.classList.contains("collapsed");
+      logToggle.setAttribute("aria-expanded", String(open));
+      logToggle.querySelector("span").textContent = open ? "收起" : "展开";
+    };
+    syncLogbar();
+    logToggle.onclick = () => {
+      S.appear.logOpen = !S.appear.logOpen;
+      applyAppearance();
+      syncLogbar();
+      if (S.appear.logOpen) {
+        const logs = $("#logs");
+        if (logs) logs.scrollTop = logs.scrollHeight;
+      }
+    };
+  }
   const mt = $("#monitorToggle");
   if (mt) mt.onclick = toggleEngine;
 }
 
 export async function refreshAll() {
-  await Promise.allSettled([refreshMonitor(), refreshGrab(), refreshPax(), refreshPresets(), refreshSettings(), refreshSession(), refreshHistory(), refreshProblemLogs()]);
+  await Promise.allSettled([refreshMonitor(), refreshGrab(), refreshPax(), refreshSettings(), refreshSession(), refreshHistory(), refreshProblemLogs()]);
 }
 // 主进程关掉小窗后会调它对齐数据（主窗隐藏期间轮询被降频）
 window.refreshAll = refreshAll;
 
 // ================= 启动 =================
+hydrateIcons(document);
 loadAppearance();
 bindGlobal();
 bindSearch();
@@ -130,7 +175,22 @@ refreshAll();
 // toast + 写一行日志会刷屏并冲掉真实日志记录。refreshGrab 的 grabTicker
 // 在其内部已固定 quiet，其余三个在这里传 opts。
 setInterval(() => { if (!document.hidden && S.page === "monitor") refreshMonitor({ quiet: true }); }, 2000);
-setInterval(() => { if (!document.hidden) refreshGrab(); }, 1000);
+// 抢票页需要每秒倒计时；其他页面只需低频维护徽标与后台状态。进入抢票页时
+// 由 registerPage 的 onEnter 立即刷新，避免切换到空数据界面。
+let _grabOffPageTicks = 0;
+setInterval(() => {
+  if (document.hidden) return;
+  if (S.page === "grab") {
+    _grabOffPageTicks = 0;
+    refreshGrab();
+    return;
+  }
+  _grabOffPageTicks += 1;
+  if (_grabOffPageTicks >= 5) {
+    _grabOffPageTicks = 0;
+    refreshGrab();
+  }
+}, 1000);
 setInterval(() => { if (!document.hidden && S.page === "history") refreshHistory({ quiet: true }); }, 30000);
 setInterval(() => { if (!document.hidden) refreshSession({ quiet: true }); }, 60000);
 document.addEventListener("visibilitychange", () => {

@@ -30,7 +30,7 @@ import order as order_mod
 import browser_order
 import notify as notify_mod
 
-CONFIG_PATH = os.path.join(HERE, "config.json")
+CONFIG_PATH = appcommon.config_path(HERE)
 
 # 中文 Windows 下 stdin/stdout 默认走 ANSI 代码页（GBK），而 Electron 侧写的是 UTF-8 字节，
 # 中文参数会被按 GBK 解码成乱码（症状：searchStation 查「长葛」返回空、拼音正常）。
@@ -345,17 +345,18 @@ def _pause_all_tasks_on_startup():
 
 
 def _auto_start_engine():
-    """启动软件即启动监控引擎；config.json 里 auto_start_engine=false 可关。
+    """启动时恢复暂停标记，但保持监控引擎按需启动。
 
-    先暂停所有任务再起引擎（2026-10-25 用户口径：重开窗口一律不自动恢复）：
-    get_engine() 首次创建时会读一遍 state 文件，顺序反了引擎会把上次在跑的
-    任务直接捡起来开抢。
+    空闲引擎也会做会话探测，首次创建还可能加载站点表，极端情况下会启动
+    真实 Edge。用户只是打开窗口时不应付出这部分内存与联网；恢复任务时由
+    rpc_set_task_status 切到 monitoring 并显式创建引擎。
     """
     if not load_config().get("auto_start_engine", True):
         grabber.log("[启动] auto_start_engine=false，跳过自动启动引擎")
         return False
     _pause_all_tasks_on_startup()
-    return start_engine()
+    grabber.log("[启动] 没有运行中的任务，监控引擎保持按需启动")
+    return False
 
 
 # ---------------- 日志泵 ----------------
