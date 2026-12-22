@@ -73,7 +73,7 @@ from grabber_utils import (
     _norm_query,
 )
 
-__version__ = "1.1.3"
+__version__ = "1.1.0"
 LAUNCHER_CFG_PATH = appcommon.launcher_config_path(HERE)
 GRAB_TASKS_PATH = appcommon.data_path("grab_tasks.json")
 LOG_DIR = appcommon.logs_dir(HERE)

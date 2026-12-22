@@ -96,3 +96,6 @@ config.json.pbak*
 !release/
 !release/12306-ticket-monitor/
 !release/12306-ticket-monitor/**
+
+# 应用自身的 Cargo.lock 用于锁定依赖，不按运行时临时锁文件忽略。
+!desktop/src-tauri/Cargo.lock
